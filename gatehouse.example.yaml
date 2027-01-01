@@ -1,0 +1,28 @@
+# gatehouse.example.yaml: `gatehouse run <this file>`. Every setting is here.
+server:
+  listen: 0.0.0.0:8040            # for clients
+  manage: 0.0.0.0:8041            # health and metrics; never publish it
+  behind: []                      # proxies whose X-Forwarded-For is believed, such as 172.18.0.0/16
+  max_request_size: 1MiB
+  max_concurrency: 256            # requests at once; one tenant gets half
+roundhouse:
+  url: http://roundhouse:8090
+  # token: ${ROUNDHOUSE_TOKEN}    # if roundhouse asks for one
+defaults:                         # for each route
+  timeout: 30s
+  concurrency: 32
+# domain: apps.example            # gives each tenant <tenant>.apps.example too
+hosts:
+  shop.example: { tenant: shop }  # a name has one tenant
+tenants:
+  shop:
+    routes:
+      orders:
+        host: shop.example
+        path: /orders/*           # exact, or ends in /*
+        methods: [GET, POST]      # all, if left out
+        to: orders-api            # a function of this tenant
+        access: public            # has to be written
+# tracing:
+#   endpoint: http://collector:4318/v1/traces
+#   sample: 0.1

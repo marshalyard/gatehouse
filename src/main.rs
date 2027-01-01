@@ -1,0 +1,114 @@
+//! gatehouse: the API gateway.
+
+use std::process::ExitCode;
+
+use gatehouse::config::{self, Config};
+use gatehouse::server::Server;
+use telegraph::{process, warn};
+use tokio::sync::oneshot;
+
+const USAGE: &str = "usage:
+  gatehouse run <config.yaml>
+  gatehouse check <config.yaml>
+  gatehouse --version | --help";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args[..] {
+        ["--version" | "-V"] => {
+            println!("gatehouse {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        ["--help" | "-h"] => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        ["check", path] => load(path).map(|config| print!("{}", table(&config))),
+        ["run", path] => run(path),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problem) => {
+            eprintln!("{problem}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn load(path: &str) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    config::load(&text, &|name| std::env::var(name).ok())
+        .map_err(|problems| format!("{path}:\n{problems}"))
+}
+
+/// What is open to whom, which `check` shows before it is served.
+fn table(config: &Config) -> String {
+    let mut table = String::new();
+    for route in &config.routes {
+        let below = if route.below { "/*" } else { "" };
+        let methods = route.methods.as_ref().map(|methods| {
+            let names: Vec<&str> = methods.iter().map(|method| method.as_str()).collect();
+            names.join(",")
+        });
+        table.push_str(&format!(
+            "public  {} {}{}{below} -> {}/{}\n",
+            methods.as_deref().unwrap_or("*"),
+            route.host,
+            route.path,
+            route.tenant,
+            route.to,
+        ));
+    }
+    if table.is_empty() {
+        table.push_str("no routes\n");
+    }
+    table
+}
+
+fn run(path: &str) -> Result<(), String> {
+    let config = load(path)?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let result = runtime.block_on(serve(path, config));
+    runtime.shutdown_background();
+    result
+}
+
+async fn serve(path: &str, config: Config) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("cannot start: {error}");
+    let server = Server::start(&config).await.map_err(failed)?;
+    // Installed before saying we are listening; until then a signal ends the process.
+    let (mut hang_up, mut end) = process::signals().map_err(failed)?;
+    let state = server.state();
+    let address = server.local_addr().map_err(failed)?;
+    let manage = server.manage_addr().map_err(failed)?;
+    eprintln!("listening on {address}; health and metrics on {manage}");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(server.run_until(async {
+        let _ = stopped.await;
+    }));
+    loop {
+        tokio::select! {
+            () = hang_up.asked() => match load(path) {
+                Ok(config) => {
+                    state.reload(config);
+                    eprintln!("reloaded {path}");
+                }
+                Err(problem) => warn!("kept the old config: {problem}"),
+            },
+            () = end.asked() => break,
+        }
+    }
+    eprintln!("stopping");
+    let _ = stop.send(());
+    let finish = async {
+        let _ = server.await;
+    };
+    end.finish(finish, "cutting off requests that still run")
+        .await;
+    Ok(())
+}

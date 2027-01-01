@@ -1,0 +1,112 @@
+//! What a config may say, and above all what it may not.
+
+use gatehouse::config::{self, Config};
+
+fn load(text: &str) -> Result<Config, String> {
+    config::load(text, &|_| None).map_err(|problems| problems.to_string())
+}
+
+fn with_route(route: &str) -> Result<Config, String> {
+    load(&format!(
+        "roundhouse: {{ url: 'http://roundhouse:8090' }}\n\
+         hosts: {{ shop.example: {{ tenant: shop }}, blog.example: {{ tenant: blog }} }}\n\
+         tenants: {{ shop: {{ routes: {{ a: {{ {route} }} }} }} }}\n"
+    ))
+}
+
+const GOOD: &str = "host: shop.example, path: /a, to: f, access: public";
+
+#[test]
+fn a_plain_config_is_read() {
+    let config = with_route(GOOD).unwrap();
+    assert_eq!(config.server.listen.port(), 8040);
+    assert_eq!(config.server.manage.port(), 8041);
+    assert_eq!(config.server.max_request_size, 1 << 20);
+    assert_eq!(config.server.max_concurrency, 256);
+}
+
+#[test]
+fn nothing_is_public_by_accident() {
+    let problems = with_route("host: shop.example, path: /a, to: f").unwrap_err();
+    assert!(problems.contains("access"), "{problems}");
+    for access in ["stationmaster", "function", "open", "''"] {
+        let route = format!("host: shop.example, path: /a, to: f, access: {access}");
+        assert!(with_route(&route).is_err(), "{access}");
+    }
+}
+
+#[test]
+fn a_tenant_uses_only_its_own_hosts() {
+    for host in ["blog.example", "other.example"] {
+        let problems = with_route(&GOOD.replace("shop.example", host)).unwrap_err();
+        assert!(problems.contains("host"), "{problems}");
+    }
+    let domain = "domain: apps.example\nroundhouse: { url: 'http://r:1' }\n\
+        tenants: { shop: { routes: { a: { host: shop.apps.example, path: /a, to: f, access: public } } } }\n";
+    load(domain).unwrap();
+    assert!(load(&domain.replace("host: shop.", "host: blog.")).is_err());
+    // Nor can the operator give away the name that a tenant has by the domain.
+    let taken = format!("{domain}hosts: {{ shop.apps.example: {{ tenant: blog }} }}\n");
+    assert!(load(&taken).is_err());
+}
+
+#[test]
+fn paths_and_names_that_mean_nothing_clear_are_refused() {
+    for path in [
+        "a", "/a*", "/a/*/b", "/{id}", "/a/../b", "/a?x", "/a/%2f", "",
+    ] {
+        let route = format!("host: shop.example, path: '{path}', to: f, access: public");
+        assert!(with_route(&route).is_err(), "{path}");
+    }
+    for bad in ["to: '../x'", "to: 'A'", "to: ''"] {
+        assert!(with_route(&GOOD.replace("to: f", bad)).is_err(), "{bad}");
+    }
+    assert!(with_route(&format!("{GOOD}, methods: []")).is_err());
+    assert!(with_route(&format!("{GOOD}, methods: [get]")).is_err());
+    assert!(with_route(&format!("{GOOD}, timeout: 0s")).is_err());
+    assert!(with_route(&format!("{GOOD}, concurrency: 0")).is_err());
+    assert!(with_route(&format!("{GOOD}, unknown: 1")).is_err());
+}
+
+#[test]
+fn two_routes_for_the_same_requests_are_refused() {
+    let two = |one: &str, other: &str| {
+        load(&format!(
+            "roundhouse: {{ url: 'http://r:1' }}\nhosts: {{ shop.example: {{ tenant: shop }} }}\n\
+             tenants: {{ shop: {{ routes: {{\n\
+             a: {{ host: shop.example, to: f, access: public, {one} }},\n\
+             b: {{ host: shop.example, to: g, access: public, {other} }} }} }} }}\n"
+        ))
+    };
+    assert!(two("path: /a", "path: /a").is_err());
+    assert!(two("path: '/a/*'", "path: '/a/*'").is_err());
+    assert!(two("path: /a, methods: [GET, PUT]", "path: /a, methods: [PUT]").is_err());
+    assert!(two("path: /a", "path: '/a/*'").is_ok());
+    assert!(two("path: /a", "path: /a, methods: [PUT]").is_ok());
+    assert!(two("path: /a, methods: [GET]", "path: /a, methods: [PUT]").is_ok());
+}
+
+#[test]
+fn a_proxy_is_named_by_its_network() {
+    let with = |behind: &str| {
+        load(&format!(
+            "server: {{ behind: [{behind}] }}\nroundhouse: {{ url: 'http://r:1' }}\n"
+        ))
+    };
+    assert!(with("'10.0.0.0/8', '192.0.2.1', 'fd00::/8'").is_ok());
+    for bad in ["'10.0.0.0/33'", "'proxy'", "'10.0.0.0/x'"] {
+        assert!(with(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn roundhouse_is_reached_without_tls() {
+    // For now: it is on the platform's own network.
+    assert!(load("roundhouse: { url: 'https://r:1' }\n").is_err());
+}
+
+#[test]
+fn the_example_config_is_right() {
+    let config = load(include_str!("../gatehouse.example.yaml")).unwrap();
+    assert_eq!(config.routes.len(), 1);
+}
