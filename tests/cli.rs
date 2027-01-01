@@ -27,7 +27,7 @@ fn check_shows_what_is_open_to_whom() {
     assert!(good.status.success());
     assert_eq!(
         String::from_utf8_lossy(&good.stdout),
-        "public  * shop.example/orders/* -> shop/orders-api\n"
+        "public         * shop.example/orders/* -> shop/orders-api\n"
     );
     let bad = check("roundhouse: { url: 'nowhere' }\n");
     assert!(!bad.status.success());
@@ -96,8 +96,65 @@ async fn a_new_config_is_taken_whole_or_not_at_all() {
     assert_eq!(status("/carts").await, 200);
     assert_eq!(calls.all().len(), 3);
 
+    // It was started without stationmaster, so a route for accounts must stay shut, not open.
+    let key = "0".repeat(64);
+    write(&format!(
+        "\nstationmaster: {{ url: 'http://127.0.0.1:1', public_key: '{key}' }}{}",
+        ROUTES.replace("access: public", "access: stationmaster")
+    ));
+    hang_up();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(status("/orders").await, 503);
+    assert_eq!(calls.all().len(), 3);
+
     let pid = child.id().to_string();
     Command::new("kill").args(["-TERM", &pid]).status().unwrap();
     assert!(child.wait().unwrap().success());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Each refusal is a line about its route, with the trace that the answer names; and a stranger
+/// cannot fill the log with them.
+#[tokio::test]
+async fn a_refusal_is_a_line_about_its_route() {
+    let folder = std::env::temp_dir().join(format!("gatehouse-lines-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("config.yaml");
+    let text = format!(
+        "server: {{ listen: '127.0.0.1:0', manage: '127.0.0.1:0' }}\n\
+         roundhouse: {{ url: 'http://127.0.0.1:1' }}\n{}",
+        ROUTES.replace("access: public", "access: public, timeout: 100ms")
+    );
+    std::fs::write(&file, text).unwrap();
+    let mut child = Command::new(PROGRAM)
+        .arg("run")
+        .arg(&file)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    let address = first
+        .split("listening on ")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_string();
+    let reader = std::thread::spawn(move || lines.map(Result::unwrap).collect::<Vec<_>>());
+    let got = send(&address, "GET", "/orders", "shop.example", "", "").await;
+    let trace = got.header("gatehouse-trace").unwrap().to_string();
+    for _ in 0..80 {
+        send(&address, "GET", "/orders", "shop.example", "", "").await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let lines = reader.join().unwrap();
+    let about: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains(" gatehouse:shop:route/all "))
+        .collect();
+    assert!(about[0].contains(&format!("trace={trace}")), "{}", about[0]);
+    assert!(about[0].contains("504"), "{}", about[0]);
+    assert_eq!(about.len(), 60, "{}", about.len());
     std::fs::remove_dir_all(folder).unwrap();
 }

@@ -4,7 +4,8 @@ use std::process::ExitCode;
 
 use gatehouse::config::{self, Config};
 use gatehouse::server::Server;
-use telegraph::{process, warn};
+use telegraph::log::Shipper;
+use telegraph::{info, process, warn};
 use tokio::sync::oneshot;
 
 const USAGE: &str = "usage:
@@ -56,7 +57,8 @@ fn table(config: &Config) -> String {
             names.join(",")
         });
         table.push_str(&format!(
-            "public  {} {}{}{below} -> {}/{}\n",
+            "{:<14} {} {}{}{below} -> {}/{}\n",
+            route.access.name(),
             methods.as_deref().unwrap_or("*"),
             route.host,
             route.path,
@@ -81,12 +83,25 @@ fn run(path: &str) -> Result<(), String> {
 async fn serve(path: &str, config: Config) -> Result<(), String> {
     let failed = |error: std::io::Error| format!("cannot start: {error}");
     let server = Server::start(&config).await.map_err(failed)?;
+    let own = server.identity();
+    let shipper = match &config.logbook {
+        Some(logbook) => {
+            let shipper = Shipper::start(&logbook.url, "gatehouse", own.clone())
+                .map_err(|error| format!("cannot start: logbook: {error}"))?;
+            telegraph::log::send_to(shipper.clone());
+            Some(shipper)
+        }
+        None => None,
+    };
+    if let Some(own) = &own {
+        info!("{} has the public key {}", own.name, own.key.public());
+    }
     // Installed before saying we are listening; until then a signal ends the process.
     let (mut hang_up, mut end) = process::signals().map_err(failed)?;
     let state = server.state();
     let address = server.local_addr().map_err(failed)?;
     let manage = server.manage_addr().map_err(failed)?;
-    eprintln!("listening on {address}; health and metrics on {manage}");
+    info!("listening on {address}; health and metrics on {manage}");
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(server.run_until(async {
         let _ = stopped.await;
@@ -94,21 +109,27 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     loop {
         tokio::select! {
             () = hang_up.asked() => match load(path) {
-                Ok(config) => {
-                    state.reload(config);
-                    eprintln!("reloaded {path}");
+                Ok(new) => {
+                    if new.stationmaster != config.stationmaster {
+                        warn!("a change of stationmaster needs a restart");
+                    }
+                    state.reload(new);
+                    info!("reloaded {path}");
                 }
                 Err(problem) => warn!("kept the old config: {problem}"),
             },
             () = end.asked() => break,
         }
     }
-    eprintln!("stopping");
+    info!("stopping");
     let _ = stop.send(());
     let finish = async {
         let _ = server.await;
     };
     end.finish(finish, "cutting off requests that still run")
         .await;
+    if let Some(shipper) = &shipper {
+        shipper.flush().await;
+    }
     Ok(())
 }

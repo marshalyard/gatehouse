@@ -5,6 +5,13 @@ server:
   behind: []                      # proxies whose X-Forwarded-For is believed, such as 172.18.0.0/16
   max_request_size: 1MiB
   max_concurrency: 256            # requests at once; one tenant gets half
+storage: { path: /var/lib/gatehouse }   # its key and the copy of the policies
+# stationmaster:                  # needed for `access: stationmaster`
+#   url: http://stationmaster:8060
+#   public_key: "3f9a…"         # it prints it when it starts
+#   max_age: 1h                   # how old the copy may get while it is down; no limit if left out
+# logbook:
+#   url: http://logbook:8030
 roundhouse:
   url: http://roundhouse:8090
   # token: ${ROUNDHOUSE_TOKEN}    # if roundhouse asks for one
@@ -22,7 +29,7 @@ tenants:
         path: /orders/*           # exact, or ends in /*
         methods: [GET, POST]      # all, if left out
         to: orders-api            # a function of this tenant
-        access: public            # has to be written
+        access: public            # has to be written: public, function or stationmaster
 # tracing:
 #   endpoint: http://collector:4318/v1/traces
 #   sample: 0.1

@@ -5,8 +5,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 The API gateway: it gives a function a public address. Its
 [design](https://marshalyard.github.io/docs/design/gatehouse.html) says where it is going.
 
-**So far (step 1):** routes that are open to anyone, from a config file. A function gets each request as an event,
-as it does from pointsman.
+**So far (steps 1 and 2):** routes from a config file, open to anyone or only to whom stationmaster's policies let. A
+function gets each request as an event, as it does from pointsman.
 
 ## Use
 
@@ -18,12 +18,28 @@ curl -H 'host: shop.example' http://127.0.0.1:8040/orders/42
 
 Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
 
-- **Only open routes:** `access: public` has to be written. Calls by accounts of stationmaster come in step 2. Until
-  then roundhouse has to accept gatehouse without one: with no `stationmaster` of its own, and its token if it has one.
+- **`access` has to be written** for each route: `public` and `function` are open to anyone (`function` says that the
+  function checks), and `stationmaster` needs `gatehouse:CallRoute` on `gatehouse:<tenant>:route/<name>`.
 - **No TLS:** put a proxy such as Caddy in front before anyone outside reaches it, and name its network in
   `server.behind`.
 - **A route** takes a host of its tenant, a path that is exact or ends in `/*`, and methods. The function gets the
   whole path.
+
+## With stationmaster
+
+Add its address and key. gatehouse prints its own public key when it starts, which an operator registers:
+
+```yaml
+kind: Component
+name: gatehouse
+component: gatehouse
+key: "b71c…"
+```
+
+roundhouse is then called in the name of the route, so a route may call its own function without a policy. A caller
+sends its token in `Marshalyard-Token`, made with `stationmaster token --for gatehouse`, and the function reads who
+they are in `ce-caller`. With `logbook`, each refusal is a line about its route, with the answer's trace ID; at most
+60 a minute for a route.
 
 ## What a client gets
 
@@ -33,12 +49,13 @@ function's, has `Gatehouse-Refused` too:
 | Status | `Gatehouse-Refused` | |
 |---|---|---|
 | 400 | `invalid` | no single `Host`, or a path that could be read in two ways |
+| 401, 403 | `not-allowed` | no valid token, or no policy allows it |
 | 404 | `no-route` | no such host or path |
 | 405 | `method` | the path's routes take other methods |
 | 408 | `slow` | the body took too long |
 | 413 | `too-large` | the body is too large |
 | 502 | `failed` | roundhouse refused the call, or the function's answer could not be passed on |
-| 503 | `busy`, `unavailable` | too many requests at once, or roundhouse cannot be reached |
+| 503 | `busy`, `unavailable` | too many requests at once; roundhouse cannot be reached; or no permissions were received yet |
 | 504 | `timeout` | the route's `timeout` passed |
 
 ## Operation
@@ -47,7 +64,7 @@ function's, has `Gatehouse-Refused` too:
 
 ## Development
 
-`cargo test` runs it all, with a stand-in for roundhouse. `tests/image.sh` checks the container image.
+`cargo test` runs it all, with stand-ins for roundhouse and stationmaster. `tests/image.sh` checks the container image.
 
 ## Licence
 

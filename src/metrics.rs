@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use telegraph::guard::Guard;
 use telegraph::metrics::Text;
 
 const SECONDS: [f64; 9] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0, 5.0, 30.0];
@@ -79,7 +80,7 @@ impl Metrics {
         route.bytes_out += bytes_out;
     }
 
-    pub fn render(&self) -> String {
+    pub fn render(&self, guard: Option<&Guard>) -> String {
         let all = self.all();
         let mut text = Text::default();
         let label = |route: &str| format!("route=\"{route}\"");
@@ -154,6 +155,9 @@ impl Metrics {
         for (status, count) in &all.unrouted {
             let labels = format!("status=\"{status}\"");
             text.sample("gatehouse_unrouted_total", &labels, count);
+        }
+        if let Some(guard) = guard {
+            guard.metrics("gatehouse", &mut text);
         }
         text.finish()
     }

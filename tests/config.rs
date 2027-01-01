@@ -29,7 +29,7 @@ fn a_plain_config_is_read() {
 fn nothing_is_public_by_accident() {
     let problems = with_route("host: shop.example, path: /a, to: f").unwrap_err();
     assert!(problems.contains("access"), "{problems}");
-    for access in ["stationmaster", "function", "open", "''"] {
+    for access in ["open", "Public", "''"] {
         let route = format!("host: shop.example, path: /a, to: f, access: {access}");
         assert!(with_route(&route).is_err(), "{access}");
     }
@@ -109,4 +109,12 @@ fn roundhouse_is_reached_without_tls() {
 fn the_example_config_is_right() {
     let config = load(include_str!("../gatehouse.example.yaml")).unwrap();
     assert_eq!(config.routes.len(), 1);
+}
+
+#[test]
+fn a_route_for_accounts_needs_stationmaster() {
+    let route = "host: shop.example, path: /a, to: f, access: stationmaster";
+    let problems = with_route(route).unwrap_err();
+    assert!(problems.contains("stationmaster"), "{problems}");
+    assert!(with_route(&route.replace("access: stationmaster", "access: function")).is_ok());
 }

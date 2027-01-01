@@ -2,12 +2,17 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use http::{Method, Uri};
 use serde::Deserialize;
 pub use telegraph::config::Errors;
-use telegraph::config::{address, duration, parse, size, Check, Tracing, TracingFile};
+use telegraph::config::{
+    address, duration, parse, size, Check, Logbook, LogbookFile, StationmasterFile, Tracing,
+    TracingFile,
+};
+use telegraph::guard::Settings;
 
 use crate::route;
 
@@ -16,6 +21,12 @@ pub struct Config {
     pub server: Server,
     pub roundhouse: Roundhouse,
     pub routes: Vec<Route>,
+    /// Where its key is kept, and the copy of the policies.
+    pub storage: PathBuf,
+    /// Who says who may call. Without it, only open routes are possible.
+    pub stationmaster: Option<Settings>,
+    /// Where its lines go, besides standard error.
+    pub logbook: Option<Logbook>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
 }
@@ -53,8 +64,30 @@ pub struct Route {
     pub methods: Option<Vec<Method>>,
     /// A function of this tenant.
     pub to: String,
+    pub access: Access,
     pub timeout: Duration,
     pub concurrency: u32,
+}
+
+/// Who may call a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Anyone.
+    Public,
+    /// Anyone, as far as gatehouse is concerned: the function checks.
+    Function,
+    /// Whom stationmaster's policies let.
+    Stationmaster,
+}
+
+impl Access {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Function => "function",
+            Self::Stationmaster => "stationmaster",
+        }
+    }
 }
 
 /// An address, or all that begin with the same bits.
@@ -111,6 +144,16 @@ struct File {
     tenants: BTreeMap<String, TenantFile>,
     #[serde(default)]
     tracing: TracingFile,
+    #[serde(default)]
+    storage: StorageFile,
+    stationmaster: Option<StationmasterFile>,
+    logbook: Option<LogbookFile>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageFile {
+    path: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -213,6 +256,14 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         check.fail("roundhouse.token", "cannot be sent in a header");
     }
 
+    let connected = file.stationmaster.is_some();
+    let stationmaster = check.stationmaster(file.stationmaster);
+    let logbook = file.logbook.and_then(|raw| check.logbook(raw));
+    let default = PathBuf::from("/var/lib/gatehouse");
+    let storage = check.value("storage.path", file.storage.path, default, |text| {
+        Ok(PathBuf::from(text))
+    });
+
     let timeout = check.value(
         "defaults.timeout",
         file.defaults.timeout,
@@ -256,11 +307,26 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             let at = format!("tenants.{tenant}.routes.{name}");
             check.short_name(&at, &name);
             check.short_name(&format!("{at}.to"), &raw.to);
-            match raw.access.as_deref() {
-                Some("public") => {}
-                None => check.fail(&format!("{at}.access"), "is missing; write `public`"),
-                Some(_) => check.fail(&format!("{at}.access"), "can only be `public` so far"),
-            }
+            let field = format!("{at}.access");
+            let access = match raw.access.as_deref() {
+                Some("function") => Access::Function,
+                Some("stationmaster") => {
+                    if !connected {
+                        check.fail(&field, "needs the `stationmaster` section");
+                    }
+                    Access::Stationmaster
+                }
+                Some("public") => Access::Public,
+                other => {
+                    let problem = match other {
+                        None => "is missing",
+                        Some(_) => "is not one of these",
+                    };
+                    let choices = "`public`, `function` or `stationmaster`";
+                    check.fail(&field, &format!("{problem}; write {choices}"));
+                    Access::Stationmaster
+                }
+            };
             let host = raw.host.to_ascii_lowercase();
             let own = hosts.get(&host) == Some(&tenant)
                 || domain
@@ -297,6 +363,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
                 below,
                 methods,
                 to: raw.to,
+                access,
                 timeout,
                 concurrency,
             };
@@ -315,6 +382,9 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         roundhouse: Roundhouse { url, token },
         routes,
         tracing,
+        storage,
+        stationmaster,
+        logbook,
     });
     match config {
         Some(config) => check.finish(config),

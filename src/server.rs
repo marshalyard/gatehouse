@@ -18,16 +18,21 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
+use telegraph::access::Ask;
+use telegraph::connection::Times;
+use telegraph::deletion::Deletions;
+use telegraph::guard::{component, Guard};
+use telegraph::identity::{self, Identity, Name, SHORT};
 use telegraph::live::Live;
+use telegraph::log;
 use telegraph::server::{answer, operate, serve, Peer};
 use telegraph::tenant::DEFAULT;
 use telegraph::trace::{Active, Kind, Tracer};
-use telegraph::{log, warn};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, Instant, Sleep};
 
-use crate::config::{Config, Route};
+use crate::config::{Access, Config, Route};
 use crate::metrics::Metrics;
 use crate::{forward, route};
 
@@ -48,6 +53,9 @@ const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 
 type Problem = Box<dyn std::error::Error + Send + Sync>;
 
+/// The most lines about one route in a minute, so that strangers cannot fill its tenant's log.
+const LINES: u32 = 60;
+
 /// What is served, and what is counted about it.
 pub struct State {
     config: Live<Config>,
@@ -55,6 +63,10 @@ pub struct State {
     running: Arc<Running>,
     client: Client<HttpConnector, Upload>,
     tracer: Tracer,
+    /// Who may call, and who gatehouse is. Only with stationmaster.
+    guard: Option<Arc<Guard>>,
+    deletions: Deletions,
+    lines: Lines,
 }
 
 impl State {
@@ -81,6 +93,20 @@ impl Server {
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .build(connector);
+        let deletions = Deletions::default();
+        let guard = match &config.stationmaster {
+            Some(settings) => {
+                std::fs::create_dir_all(&config.storage)?;
+                let (storage, times) = (&config.storage, Times::default());
+                let opened =
+                    Guard::open_removing("gatehouse", settings, storage, times, &deletions).await;
+                let (guard, follow) = opened?;
+                tokio::spawn(follow);
+                tokio::spawn(remove(deletions.clone()));
+                Some(Arc::new(guard))
+            }
+            None => None,
+        };
         Ok(Self {
             listener: TcpListener::bind(config.server.listen).await?,
             manage: TcpListener::bind(config.server.manage).await?,
@@ -90,8 +116,17 @@ impl Server {
                 running: Arc::default(),
                 client,
                 tracer,
+                guard,
+                deletions,
+                lines: Lines::default(),
             }),
         })
+    }
+
+    /// Who gatehouse is to the other components. An operator tells stationmaster its public key.
+    pub fn identity(&self) -> Option<Identity> {
+        let guard = self.state.guard.as_ref()?;
+        Some(guard.identity().clone())
     }
 
     /// For changing what is served while it runs.
@@ -136,9 +171,46 @@ impl Server {
     }
 }
 
+/// Nothing of a tenant is kept here, and its routes in the file are not served once it is deleted.
+async fn remove(deletions: Deletions) {
+    loop {
+        deletions.asked().await;
+        for tenant in deletions.wanted() {
+            deletions.done(&tenant);
+        }
+    }
+}
+
+/// How many lines were written about each route since when, and how many were left out.
+#[derive(Default)]
+struct Lines(Mutex<HashMap<String, (Instant, u32, u64)>>);
+
+impl Lines {
+    /// Whether one more may be written, and how many like it were not.
+    fn another(&self, route: &str) -> Option<u64> {
+        let mut all = lock(&self.0);
+        let now = Instant::now();
+        let new = || (now, 0, 0);
+        let (since, written, left_out) = all.entry(route.to_string()).or_insert_with(new);
+        if now.duration_since(*since) >= Duration::from_secs(60) {
+            (*since, *written) = (now, 0);
+        }
+        if *written >= LINES {
+            *left_out += 1;
+            return None;
+        }
+        *written += 1;
+        Some(std::mem::take(left_out))
+    }
+}
+
+/// Why an answer of gatehouse's own was given, for the route's line and not for the client.
+#[derive(Clone)]
+struct Reason(String);
+
 fn operated(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>> {
     // It is ready as soon as it listens: its routes are read before that.
-    let metrics = || state.metrics.render();
+    let metrics = || state.metrics.render(state.guard.as_deref());
     operate(request, || Ok(()), metrics)
         .unwrap_or_else(|| answer(StatusCode::NOT_FOUND, "not found"))
 }
@@ -220,6 +292,9 @@ async fn handle(
         return invalid("the path can be read in two ways");
     }
     let route = match route::find(&config.routes, &host, path, &head.method) {
+        Ok(route) if state.deletions.is_deleted(&route.tenant) => {
+            return refuse(StatusCode::NOT_FOUND, "no-route", "not found");
+        }
         Ok(route) => route,
         Err(route::Missing::Route) => {
             return refuse(StatusCode::NOT_FOUND, "no-route", "not found");
@@ -251,12 +326,27 @@ async fn handle(
         sent: 0,
         _places: Vec::new(),
     };
+    let event = log::call_id();
+    let trace = traceparent.split('-').nth(1).unwrap_or_default();
+    let about = format!("gatehouse:{}:route/{}", route.tenant, route.name);
+    let caller = match permitted(state, route, &mut head, &about, trace) {
+        Ok(caller) => caller,
+        Err(response) => {
+            let mut response = *response;
+            say(state, &about, trace, &event, &response);
+            response.body_mut().record = Some(record);
+            return response;
+        }
+    };
+    // Also where none is asked for: nobody's token of ours may reach the function.
+    identity::take(&mut head.headers, false);
     let Some(places) = state.running.enter(route, config.server.max_concurrency) else {
         state.metrics.busy(&label);
         let status = StatusCode::SERVICE_UNAVAILABLE;
         let mut response = refuse(status, "busy", "too many requests are running");
         let headers = response.headers_mut();
         headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        say(state, &about, trace, &event, &response);
         response.body_mut().record = Some(record);
         return response;
     };
@@ -286,7 +376,7 @@ async fn handle(
         let client = client.to_string();
         let added = [
             ("ce-specversion", "1.0"),
-            ("ce-id", &log::call_id()),
+            ("ce-id", &event),
             ("ce-source", &source),
             ("ce-type", "http.request"),
             ("ce-time", time),
@@ -302,23 +392,114 @@ async fn handle(
         if let Ok(value) = HeaderValue::from_str(traceparent) {
             head.headers.insert(TRACEPARENT, value);
         }
+        if let Some(caller) = &caller {
+            if let Ok(value) = HeaderValue::from_str(caller.as_str()) {
+                head.headers.insert("ce-caller", value);
+            }
+        }
+        if let Some((name, value)) = signed(state, &about) {
+            head.headers.insert(name, value);
+        }
         let token = config.roundhouse.token.as_ref();
         if let Some(value) = token.and_then(|token| HeaderValue::from_str(token).ok()) {
             head.headers.insert(ROUNDHOUSE_TOKEN, value);
         }
         call(state, &config, route, head, body, received).await
     };
-    if response.status().is_server_error() && response.headers().contains_key(REFUSED) {
-        warn!(
-            "gatehouse:{}:route/{} answered {} (trace {})",
-            route.tenant,
-            route.name,
-            response.status().as_u16(),
-            traceparent.split('-').nth(1).unwrap_or_default()
-        );
+    if response.headers().contains_key(REFUSED) {
+        say(state, &about, trace, &event, &response);
     }
     response.body_mut().record = Some(record);
     response
+}
+
+/// Who calls, if the route asks, or the answer that refuses them.
+fn permitted(
+    state: &State,
+    route: &Route,
+    head: &mut http::request::Parts,
+    about: &str,
+    trace: &str,
+) -> Result<Option<Name>, Box<Response<Reply>>> {
+    if route.access != Access::Stationmaster {
+        return Ok(None);
+    }
+    let unavailable = || {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        Box::new(refuse(status, "unavailable", "try again later"))
+    };
+    // A reload may bring such a route to a gatehouse that was started without stationmaster.
+    let (Some(guard), Ok(resource)) = (&state.guard, about.parse::<Name>()) else {
+        return Err(unavailable());
+    };
+    let caller = guard
+        .caller(&mut head.headers, false)
+        .map_err(turned_away)?;
+    let source = format!("/gatehouse/{}/{}", route.tenant, route.name);
+    let ask = Ask {
+        caller: &caller,
+        action: "gatehouse:CallRoute",
+        resource: &resource,
+        facts: &[
+            ("http.method", head.method.as_str()),
+            ("event.type", "http.request"),
+            ("event.source", &source),
+        ],
+    };
+    guard.allow(&ask, Some(trace)).map_err(|refusal| {
+        let mut response = turned_away(refusal);
+        let reason = format!(
+            "{caller} may not gatehouse:CallRoute on {resource}; stationmaster's `explain` says why"
+        );
+        response.extensions_mut().insert(Reason(reason));
+        response
+    })?;
+    Ok(Some(caller))
+}
+
+/// telegraph's refusal, marked as ours.
+fn turned_away(refusal: telegraph::server::Reply) -> Box<Response<Reply>> {
+    let word = match refusal.status() {
+        StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+        _ => "not-allowed",
+    };
+    let mut response = refusal.map(Reply::own);
+    let headers = response.headers_mut();
+    headers.insert(REFUSED, HeaderValue::from_static(word));
+    Box::new(response)
+}
+
+/// The token with which roundhouse is called in the name of the route.
+fn signed(state: &State, about: &str) -> Option<(HeaderName, HeaderValue)> {
+    let identity = state.guard.as_ref()?.identity();
+    let route = about.parse::<Name>().ok()?;
+    let token = identity.token(&route, &[&component("roundhouse").ok()?], SHORT);
+    let value = HeaderValue::from_str(&token).ok()?;
+    Some((identity::HEADER, value))
+}
+
+/// A line about the route, with the trace that its answer names.
+fn say(state: &State, about: &str, trace: &str, event: &str, response: &Response<Reply>) {
+    let Some(left_out) = state.lines.another(about) else {
+        return;
+    };
+    let word = response.headers().get(REFUSED);
+    let word = word.and_then(|word| word.to_str().ok()).unwrap_or_default();
+    let mut text = format!("answered {} ({word})", response.status().as_u16());
+    if let Some(Reason(reason)) = response.extensions().get::<Reason>() {
+        text = format!("{text}: {reason}");
+    }
+    if left_out > 0 {
+        text = format!("{text}; {left_out} more like this were not written");
+    }
+    let line = log::Line {
+        about,
+        level: Some(log::Level::Warn),
+        call: None,
+        trace: Some(trace),
+        event: Some(event),
+    };
+    line.write(&text);
 }
 
 fn closing(mut response: Response<Reply>) -> Response<Reply> {
@@ -410,22 +591,26 @@ async fn call(
                 "the request took too long",
             );
         }
-        Ok(Err(problem)) if problem.is_connect() => {
-            warn!(
-                "cannot reach roundhouse: {}",
-                telegraph::client::describe(&problem)
-            );
-            let status = StatusCode::SERVICE_UNAVAILABLE;
-            return refuse(status, "unavailable", "try again later");
-        }
         Ok(Err(problem)) => {
-            warn!("roundhouse: {}", telegraph::client::describe(&problem));
-            return failed();
+            let text = telegraph::client::describe(&problem);
+            let (mut response, reason) = if problem.is_connect() {
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                let response = refuse(status, "unavailable", "try again later");
+                (response, format!("cannot reach roundhouse: {text}"))
+            } else {
+                (failed(), format!("roundhouse: {text}"))
+            };
+            response.extensions_mut().insert(Reason(reason));
+            return response;
         }
         Ok(Ok(response)) => response,
     };
-    if let Some(reason) = response.headers().get(ROUNDHOUSE_REFUSED) {
-        return refused_by_roundhouse(route, response.status(), reason);
+    if let Some(word) = response.headers().get(ROUNDHOUSE_REFUSED) {
+        let (status, word) = (response.status(), word.to_str().unwrap_or_default());
+        let mut refusal = refused_by_roundhouse(status);
+        let reason = format!("roundhouse refused with {}: {word}", status.as_u16());
+        refusal.extensions_mut().insert(Reason(reason));
+        return refusal;
     }
     let (mut parts, body) = response.into_parts();
     forward::answer(&mut parts.headers);
@@ -449,11 +634,7 @@ async fn call(
 }
 
 /// roundhouse's own answers are about what is between it and us, so the client gets ours.
-fn refused_by_roundhouse(
-    route: &Route,
-    status: StatusCode,
-    reason: &HeaderValue,
-) -> Response<Reply> {
+fn refused_by_roundhouse(status: StatusCode) -> Response<Reply> {
     match status {
         StatusCode::TOO_MANY_REQUESTS => {
             let status = StatusCode::SERVICE_UNAVAILABLE;
@@ -464,16 +645,7 @@ fn refused_by_roundhouse(
         }
         StatusCode::PAYLOAD_TOO_LARGE => refuse(status, "too-large", "the body is too large"),
         StatusCode::GATEWAY_TIMEOUT => refuse(status, "timeout", "the request took too long"),
-        _ => {
-            warn!(
-                "roundhouse refused gatehouse:{}:route/{} with {} ({})",
-                route.tenant,
-                route.name,
-                status.as_u16(),
-                reason.to_str().unwrap_or_default()
-            );
-            refuse(StatusCode::BAD_GATEWAY, "failed", "the request failed")
-        }
+        _ => refuse(StatusCode::BAD_GATEWAY, "failed", "the request failed"),
     }
 }
 
