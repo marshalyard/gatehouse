@@ -1,11 +1,14 @@
 //! gatehouse's config file.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use http::{Method, Uri};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 pub use telegraph::config::Errors;
 use telegraph::config::{
@@ -14,7 +17,7 @@ use telegraph::config::{
 };
 use telegraph::guard::Settings;
 
-use crate::route;
+use crate::{forward, route};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -122,7 +125,7 @@ pub struct Cors {
 }
 
 /// Who may call a route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
     /// Anyone.
     Public,
@@ -130,16 +133,30 @@ pub enum Access {
     Function,
     /// Whom stationmaster's policies let.
     Stationmaster,
+    /// Whom a function of the tenant lets.
+    Authorizer(Authorizer),
 }
 
 impl Access {
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> String {
         match self {
-            Self::Public => "public",
-            Self::Function => "function",
-            Self::Stationmaster => "stationmaster",
+            Self::Public => "public".into(),
+            Self::Function => "function".into(),
+            Self::Stationmaster => "stationmaster".into(),
+            Self::Authorizer(authorizer) => format!("authorizer {}", authorizer.function),
         }
     }
+}
+
+/// A function that decides who may call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authorizer {
+    pub function: String,
+    /// In lowercase: the headers that say who calls.
+    pub identity: Vec<String>,
+    /// How long an answer is used again. Not at all, if zero.
+    pub keep: Duration,
+    pub timeout: Duration,
 }
 
 /// An address, or all that begin with the same bits.
@@ -273,12 +290,56 @@ struct RouteFile {
     methods: Option<Vec<String>>,
     to: String,
     /// Has to be written: a forgotten line must not make something public.
-    access: Option<String>,
+    access: Option<AccessFile>,
     timeout: Option<String>,
     concurrency: Option<u32>,
     allow_from: Option<Vec<String>>,
     rate: Option<RateFile>,
     cors: Option<CorsFile>,
+}
+
+/// `access` is a word, or a map that says more.
+enum AccessFile {
+    Word(String),
+    Map(AccessMap),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessMap {
+    authorizer: Option<AuthorizerFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizerFile {
+    function: String,
+    identity: Option<Vec<String>>,
+    keep: Option<String>,
+    timeout: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for AccessFile {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        // By hand, so that a mistake in the map is named rather than "matches no variant".
+        struct Either;
+        impl<'de> Visitor<'de> for Either {
+            type Value = AccessFile;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("a word or a map for `access`")
+            }
+
+            fn visit_str<E>(self, word: &str) -> Result<AccessFile, E> {
+                Ok(AccessFile::Word(word.into()))
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<AccessFile, M::Error> {
+                AccessMap::deserialize(MapAccessDeserializer::new(map)).map(AccessFile::Map)
+            }
+        }
+        from.deserialize_any(Either)
+    }
 }
 
 /// Reads a config. `env` looks up environment variables.
@@ -389,26 +450,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             let at = format!("tenants.{tenant}.routes.{name}");
             check.short_name(&at, &name);
             check.short_name(&format!("{at}.to"), &raw.to);
-            let field = format!("{at}.access");
-            let access = match raw.access.as_deref() {
-                Some("function") => Access::Function,
-                Some("stationmaster") => {
-                    if !connected {
-                        check.fail(&field, "needs the `stationmaster` section");
-                    }
-                    Access::Stationmaster
-                }
-                Some("public") => Access::Public,
-                other => {
-                    let problem = match other {
-                        None => "is missing",
-                        Some(_) => "is not one of these",
-                    };
-                    let choices = "`public`, `function` or `stationmaster`";
-                    check.fail(&field, &format!("{problem}; write {choices}"));
-                    Access::Stationmaster
-                }
-            };
+            let access = access(&mut check, &at, raw.access, connected);
             let host = raw.host.to_ascii_lowercase();
             let own = hosts.get(&host) == Some(&tenant)
                 || domain
@@ -485,6 +527,76 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         Some(config) => check.finish(config),
         // The mistake in the URL is among them.
         None => Err(check.finish(()).err().unwrap_or(Errors(Vec::new()))),
+    }
+}
+
+fn access(check: &mut Check, at: &str, raw: Option<AccessFile>, connected: bool) -> Access {
+    let field = format!("{at}.access");
+    let problem = match raw {
+        Some(AccessFile::Word(word)) => match word.as_str() {
+            "public" => return Access::Public,
+            "function" => return Access::Function,
+            "stationmaster" => {
+                if !connected {
+                    check.fail(&field, "needs the `stationmaster` section");
+                }
+                return Access::Stationmaster;
+            }
+            _ => "is not one of these",
+        },
+        Some(AccessFile::Map(AccessMap {
+            authorizer: Some(raw),
+        })) => return Access::Authorizer(authorizer(check, &field, raw)),
+        Some(AccessFile::Map(_)) => "is not one of these",
+        None => "is missing",
+    };
+    let choices = "`public`, `function`, `stationmaster` or `{ authorizer: … }`";
+    check.fail(&field, &format!("{problem}; write {choices}"));
+    Access::Stationmaster
+}
+
+fn authorizer(check: &mut Check, access: &str, raw: AuthorizerFile) -> Authorizer {
+    let at = format!("{access}.authorizer");
+    check.short_name(&format!("{at}.function"), &raw.function);
+    let field = format!("{at}.identity");
+    if raw.identity.as_ref().is_some_and(Vec::is_empty) {
+        check.fail(&field, "must name a header, or be left out");
+    }
+    let identity: Vec<String> = raw
+        .identity
+        .unwrap_or_default()
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    for name in &identity {
+        if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            check.fail(&field, &format!("`{name}` is not the name of a header"));
+        } else if !forward::passed_on(name) {
+            let problem = format!("`{name}` is not passed on, so it cannot say who calls");
+            check.fail(&field, &problem);
+        }
+    }
+    let field = format!("{at}.keep");
+    let keep = check.value(&field, raw.keep, Duration::ZERO, duration);
+    if keep > Duration::from_secs(300) {
+        check.fail(&field, "must be at most 5m");
+    }
+    if !keep.is_zero() && identity.is_empty() {
+        check.fail(
+            &field,
+            "needs `identity`, which tells one caller from another",
+        );
+    }
+    let field = format!("{at}.timeout");
+    let timeout = check.value(&field, raw.timeout, Duration::from_secs(5), duration);
+    if timeout.is_zero() {
+        check.fail(&field, "must be longer than zero");
+    }
+    Authorizer {
+        function: raw.function,
+        identity,
+        keep,
+        timeout,
     }
 }
 

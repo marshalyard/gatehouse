@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gatehouse::config::{self, Config};
-use gatehouse::server::Server;
+use gatehouse::server::{Server, State};
 use http::{HeaderMap, HeaderValue, Request, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -56,6 +56,9 @@ async fn roundhouse(request: Request<Incoming>, calls: Calls) -> Reply {
         body: body.to_bytes().to_vec(),
     });
     let last = path.rsplit('/').next().unwrap();
+    if path.starts_with("/tenants/shop/functions/check-") {
+        return authorizer(calls).await;
+    }
     if let Some(status) = last.strip_prefix("refuse-") {
         let mut reply = answer(status.parse().unwrap(), "roundhouse's own words");
         let reason = HeaderValue::from_static("reason");
@@ -97,6 +100,47 @@ async fn roundhouse(request: Request<Incoming>, calls: Calls) -> Reply {
     answer(StatusCode::OK, "from the function")
 }
 
+/// An authorizer, which answers by what `Authorization` says.
+async fn authorizer(calls: Calls) -> Reply {
+    let seen = calls.last();
+    let said = seen.header("authorization").unwrap_or_default();
+    let (status, headers): (u16, &[(&str, &str)]) = match said {
+        "no" => (401, &[]),
+        "not-you" => (403, &[]),
+        "broken" => (500, &[]),
+        "moved" => (302, &[]),
+        // roundhouse's own, as when there is no such function.
+        "gone" => (403, &[("roundhouse-refused", "no-function")]),
+        "slow" => {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            (200, &[])
+        }
+        "nameless" => (200, &[]),
+        "two" => (200, &[("gatehouse-user", "ann"), ("gatehouse-user", "bob")]),
+        _ => (
+            200,
+            &[
+                ("gatehouse-user", "ann"),
+                ("gatehouse-context", "plan=gold"),
+            ],
+        ),
+    };
+    let mut reply = answer(
+        StatusCode::from_u16(status).unwrap(),
+        "the authorizer's words",
+    );
+    for (name, value) in headers {
+        let name = http::HeaderName::from_static(name);
+        let value = HeaderValue::from_static(value);
+        reply.headers_mut().append(name, value);
+    }
+    if said == "much" {
+        let value = HeaderValue::from_str(&"x".repeat(5000)).unwrap();
+        reply.headers_mut().insert("gatehouse-context", value);
+    }
+    reply
+}
+
 pub async fn start_roundhouse() -> (String, Calls) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -133,6 +177,7 @@ pub struct Gate {
     pub address: String,
     pub manage: String,
     pub calls: Calls,
+    pub state: Arc<State>,
     pub stop: oneshot::Sender<()>,
 }
 
@@ -150,6 +195,7 @@ pub async fn run(config: Config, calls: Calls) -> Gate {
     let address = server.local_addr().unwrap().to_string();
     let manage = server.manage_addr().unwrap().to_string();
     let (stop, stopped) = oneshot::channel();
+    let state = server.state();
     tokio::spawn(server.run_until(async {
         let _ = stopped.await;
     }));
@@ -157,6 +203,7 @@ pub async fn run(config: Config, calls: Calls) -> Gate {
         address,
         manage,
         calls,
+        state,
         stop,
     }
 }

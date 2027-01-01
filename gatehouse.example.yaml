@@ -30,7 +30,13 @@ tenants:
         path: /orders/*           # exact, or ends in /*
         methods: [GET, POST]      # all, if left out
         to: orders-api            # a function of this tenant
-        access: public            # has to be written: public, function or stationmaster
+        access: public            # has to be written: public, function, stationmaster or an authorizer
+        # access:                          # a function of this tenant decides who may call
+        #   authorizer:
+        #     function: check-session
+        #     identity: [authorization]    # a request without one of these gets 401 at once
+        #     keep: 30s                    # use an answer again; 0 if left out, at most 5m
+        #     timeout: 5s
         # allow_from: [203.0.113.0/24]     # only these addresses, on top of `access`
         # rate: { per_client: 5/s }
         # cors:                            # which pages of other addresses may use it

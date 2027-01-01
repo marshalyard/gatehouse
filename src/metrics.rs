@@ -20,6 +20,7 @@ struct Route {
     busy: u64,
     limited: u64,
     cut_off: u64,
+    asked: u64,
     bytes_in: u64,
     bytes_out: u64,
 }
@@ -57,6 +58,10 @@ impl Metrics {
 
     pub fn cut_off(&self, route: &str) {
         self.all().routes.entry(route.into()).or_default().cut_off += 1;
+    }
+
+    pub fn asked(&self, route: &str) {
+        self.all().routes.entry(route.into()).or_default().asked += 1;
     }
 
     /// `status` is `None` when the client left before there was one.
@@ -119,7 +124,7 @@ impl Metrics {
             text.sample(count, &label(name), route.count);
         }
         type Of = fn(&Route) -> u64;
-        let simple: [(&str, &str, &str, Of); 4] = [
+        let simple: [(&str, &str, &str, Of); 5] = [
             (
                 "gatehouse_requests_running",
                 "gauge",
@@ -143,6 +148,12 @@ impl Metrics {
                 "counter",
                 "Answers that were too large or slow.",
                 |r| r.cut_off,
+            ),
+            (
+                "gatehouse_authorizer_calls_total",
+                "counter",
+                "Times that an authorizer was asked.",
+                |r| r.asked,
             ),
         ];
         for (metric, kind, help, of) in simple {

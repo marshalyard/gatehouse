@@ -147,3 +147,88 @@ fn limits_and_browsers_are_written_clearly_or_not_at_all() {
         assert!(with_route(&format!("{GOOD}, {bad}")).is_err(), "{bad}");
     }
 }
+
+fn authorized(access: &str) -> Result<config::Config, config::Errors> {
+    let text = format!(
+        "roundhouse: {{ url: 'http://r' }}\nhosts: {{ a.example: {{ tenant: shop }} }}\n\
+         tenants: {{ shop: {{ routes: {{ all: {{ host: a.example, path: /, to: web, \
+         access: {access} }} }} }} }}\n"
+    );
+    config::load(&text, &|_| None)
+}
+
+#[test]
+fn an_authorizer() {
+    let full =
+        "{ authorizer: { function: check, identity: [Authorization], keep: 5m, timeout: 2s } }";
+    let config = authorized(full).unwrap();
+    let config::Access::Authorizer(authorizer) = &config.routes[0].access else {
+        panic!("{:?}", config.routes[0].access);
+    };
+    assert_eq!(authorizer.function, "check");
+    assert_eq!(authorizer.identity, ["authorization"]);
+    assert_eq!(authorizer.keep.as_secs(), 300);
+    assert_eq!(authorizer.timeout.as_secs(), 2);
+
+    let config = authorized("{ authorizer: { function: check } }").unwrap();
+    let config::Access::Authorizer(authorizer) = &config.routes[0].access else {
+        panic!("{:?}", config.routes[0].access);
+    };
+    assert_eq!(authorizer.keep.as_secs(), 0);
+    assert_eq!(authorizer.timeout.as_secs(), 5);
+}
+
+#[test]
+fn authorizers_that_are_refused() {
+    let cases = [
+        (
+            "{ authorizer: { function: No/Such } }",
+            "authorizer.function",
+        ),
+        (
+            "{ authorizer: { function: check, keep: 1s } }",
+            "needs `identity`",
+        ),
+        (
+            "{ authorizer: { function: check, identity: [authorization], keep: 6m } }",
+            "at most 5m",
+        ),
+        (
+            "{ authorizer: { function: check, timeout: 0s } }",
+            "longer than zero",
+        ),
+        (
+            "{ authorizer: { function: check, identity: [] } }",
+            "identity",
+        ),
+        (
+            "{ authorizer: { function: check, identity: ['a b'] } }",
+            "not the name of a header",
+        ),
+        // The authorizer never gets these, so they cannot say who calls it.
+        (
+            "{ authorizer: { function: check, identity: [ce-user] } }",
+            "not passed on",
+        ),
+        (
+            "{ authorizer: { function: check, identity: [marshalyard_token] } }",
+            "not passed on",
+        ),
+        (
+            "{ authorizer: { function: check, identity: [x-forwarded-for] } }",
+            "not passed on",
+        ),
+        ("{ authorizer: { function: check, kept: 1s } }", "kept"),
+        ("{ authorizer: { } }", "function"),
+        ("{ other: 1 }", "other"),
+        ("{ }", "access"),
+        ("authorizer", "is not one of these"),
+    ];
+    for (access, expected) in cases {
+        let problems = match authorized(access) {
+            Ok(_) => panic!("{access} was taken"),
+            Err(problems) => problems.to_string(),
+        };
+        assert!(problems.contains(expected), "{access}: {problems}");
+    }
+}

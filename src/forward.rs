@@ -67,13 +67,18 @@ fn remove(headers: &mut HeaderMap, gone: impl Fn(&str) -> bool) {
     }
 }
 
+/// Whether a client's header of this name, in lowercase, reaches a function.
+pub fn passed_on(name: &str) -> bool {
+    let name = name.replace('_', "-");
+    !(name.starts_with("ce-")
+        || name.starts_with("x-forwarded-")
+        || NOT_FROM_CLIENTS.contains(&name.as_str())
+        || HOP_BY_HOP.contains(&name.as_str()))
+}
+
 pub fn request(headers: &mut HeaderMap) {
     remove_connection(headers);
-    remove(headers, |name| {
-        name.starts_with("ce-")
-            || name.starts_with("x-forwarded-")
-            || NOT_FROM_CLIENTS.contains(&name)
-    });
+    remove(headers, |name| !passed_on(name));
 }
 
 pub fn answer(headers: &mut HeaderMap) {

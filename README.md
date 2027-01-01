@@ -5,7 +5,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 The API gateway: it gives a function a public address. Its
 [design](https://marshalyard.github.io/docs/design/gatehouse.html) says where it is going.
 
-**So far (steps 1 to 3, without TLS):** routes from a config file, open to anyone or only to whom stationmaster's policies let. A
+**So far (steps 1 to 3 and 7a, without TLS):** routes from a config file, open to anyone, to whom stationmaster's policies
+let, or to whom a function of the tenant lets. A
 function gets each request as an event, as it does from pointsman.
 
 ## Use
@@ -20,6 +21,7 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
 
 - **`access` has to be written** for each route: `public` and `function` are open to anyone (`function` says that the
   function checks), and `stationmaster` needs `gatehouse:CallRoute` on `gatehouse:<tenant>:route/<name>`.
+- **An authorizer** decides instead, with `access: { authorizer: { function: check-session } }`: see below.
 - **Rates:** by default a client may ask a route 20 times a second, and all together 200 times. A client is an IPv4
   address, or the first 64 bits of an IPv6 one. Behind a proxy that is not in `server.behind`, everyone is one client.
 - **`allow_from`** limits a route to addresses, and **`cors`** says which pages of other addresses may use it;
@@ -47,6 +49,27 @@ sends its token in `Marshalyard-Token`, made with `stationmaster token --for gat
 they are in `ce-caller`. With `logbook`, each refusal is a line about its route, with the answer's trace ID; at most
 60 a minute for a route.
 
+## With an authorizer
+
+```yaml
+access:
+  authorizer:
+    function: check-session     # of the same tenant
+    identity: [authorization]   # headers that say who calls; a request without one gets 401 at once
+    keep: 30s                   # default 0: asked every time; at most 5m, and needs `identity`
+    timeout: 5s                 # the default
+```
+
+The function gets the request's headers, method and path, without its body, as an event of the type `http.authorize`.
+With `2xx` the request goes on, `401` and `403` refuse it, and anything else gives `503`. It may answer with
+`Gatehouse-User` and `Gatehouse-Context` (4 KiB together), which the target function reads as `ce-user` and
+`ce-context`, with `ce-userissuer` saying which authorizer said so.
+
+A kept answer is used for the same route, method, path, query and `identity` headers, so set `keep` only if nothing
+else decides: a session that was ended works until the time is over. A reload forgets all answers. Asking has its own
+rate and number at once, as large as the route's `rate.all` and `concurrency`, and is counted in
+`gatehouse_authorizer_calls_total`.
+
 ## What a client gets
 
 Every answer has `Gatehouse-Trace`, the ID of the request's trace. One that is gatehouse's own, and not the
@@ -55,14 +78,14 @@ function's, has `Gatehouse-Refused` too:
 | Status | `Gatehouse-Refused` | |
 |---|---|---|
 | 400 | `invalid` | no single `Host`, or a path that could be read in two ways: `.`, `..`, `//`, `\`, or an encoded slash, letter or digit |
-| 401, 403 | `not-allowed` | no valid token, no policy allows it, or not an address in `allow_from` |
+| 401, 403 | `not-allowed` | no valid token, no policy allows it, the authorizer says no, or not an address in `allow_from` |
 | 404 | `no-route` | no such host or path |
 | 405 | `method` | the path's routes take other methods |
 | 408 | `slow` | the body took too long |
 | 413 | `too-large` | the body is too large |
 | 502 | `failed` | roundhouse refused the call, or the function's answer could not be passed on |
 | 429 | `rate` | too many requests; `Retry-After` says when |
-| 503 | `busy`, `unavailable` | too many requests at once; roundhouse cannot be reached; or no permissions were received yet |
+| 503 | `busy`, `unavailable` | too many requests at once; roundhouse cannot be reached; or no permissions were received yet; or the authorizer failed |
 | 504 | `timeout` | the route's `timeout` passed |
 
 ## Operation

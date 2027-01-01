@@ -15,7 +15,7 @@ use http::header::{
 };
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
@@ -34,7 +34,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, Instant, Sleep};
 
-use crate::config::{Access, Config, Network, Route};
+use crate::authorizer::{self, Verdict};
+use crate::config::{Access, Authorizer, Config, Network, Route};
+use crate::kept::Kept;
 use crate::metrics::Metrics;
 use crate::rate::{self, Rates};
 use crate::{browser, forward, route};
@@ -55,6 +57,8 @@ const ROUNDHOUSE_TOKEN: HeaderName = HeaderName::from_static("roundhouse-token")
 const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 
 type Problem = Box<dyn std::error::Error + Send + Sync>;
+/// A body on its way to roundhouse: the client's, or none.
+type Sent = Box<dyn Body<Data = Bytes, Error = Problem> + Send + Unpin>;
 
 /// The most lines about one route in a minute, so that strangers cannot fill its tenant's log.
 const LINES: u32 = 60;
@@ -64,19 +68,23 @@ pub struct State {
     config: Live<Config>,
     metrics: Metrics,
     running: Arc<Running>,
-    client: Client<HttpConnector, Upload>,
+    client: Client<HttpConnector, Sent>,
     tracer: Tracer,
     /// Who may call, and who gatehouse is. Only with stationmaster.
     guard: Option<Arc<Guard>>,
     deletions: Deletions,
     lines: Lines,
     rates: Rates,
+    /// Authorizers that are being asked, counted apart from the requests that they let in.
+    asking: Arc<Running>,
+    kept: Kept,
 }
 
 impl State {
     /// Serves `config` from now on. A change of an address or of tracing needs a restart.
     pub fn reload(&self, config: Config) {
         self.config.replace(config);
+        self.kept.clear();
     }
 }
 
@@ -124,6 +132,8 @@ impl Server {
                 deletions,
                 lines: Lines::default(),
                 rates: Rates::default(),
+                asking: Arc::default(),
+                kept: Kept::default(),
             }),
         })
     }
@@ -429,6 +439,30 @@ async fn on_route(
             return response;
         }
     };
+    let event_of = EventOf {
+        route,
+        host: &host,
+        proto: proto_of(&head.headers, trusted),
+        client: client.to_string(),
+        traceparent,
+    };
+    let said = match &route.access {
+        Access::Authorizer(authorizer) => {
+            // Before it sees the request: nobody's token of ours may reach a function.
+            identity::take(&mut head.headers, false);
+            let asked = decide(state, config, authorizer, &event_of, &label, &head);
+            match asked.await {
+                Ok(said) => Some((authorizer, said)),
+                Err(response) => {
+                    let mut response = *response;
+                    say(state, &about, trace, &event, &response);
+                    response.body_mut().record = Some(record);
+                    return response;
+                }
+            }
+        }
+        _ => None,
+    };
     // After that, so that strangers cannot use up what a route has for those who may call.
     if let Err(wait) = state.rates.take(&label, None, route.rate.all) {
         let mut response = too_fast(state, &label, wait);
@@ -440,10 +474,7 @@ async fn on_route(
     identity::take(&mut head.headers, false);
     let Some(places) = state.running.enter(route, config.server.max_concurrency) else {
         state.metrics.busy(&label);
-        let status = StatusCode::SERVICE_UNAVAILABLE;
-        let mut response = refuse(status, "busy", "too many requests are running");
-        let headers = response.headers_mut();
-        headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        let mut response = busy("too many requests are running");
         say(state, &about, trace, &event, &response);
         response.body_mut().record = Some(record);
         return response;
@@ -458,47 +489,18 @@ async fn on_route(
             "the body is too large",
         ))
     } else {
-        let proto = head.headers.get("x-forwarded-proto");
-        let proto = match proto.filter(|value| trusted && value.as_bytes() == b"https") {
-            Some(_) => "https",
-            None => "http",
-        };
-        forward::request(&mut head.headers);
-        let time = log::Line::about("").format(SystemTime::now(), "");
-        let time = time.split(' ').next().unwrap_or_default();
-        let source = format!("/gatehouse/{}/{}", route.tenant, route.name);
-        let client = client.to_string();
-        let added = [
-            ("ce-specversion", "1.0"),
-            ("ce-id", &event),
-            ("ce-source", &source),
-            ("ce-type", "http.request"),
-            ("ce-time", time),
-            ("x-forwarded-for", &client),
-            ("x-forwarded-proto", proto),
-            ("x-forwarded-host", &host),
-        ];
-        for (name, value) in added {
-            if let Ok(value) = HeaderValue::from_str(value) {
-                head.headers.insert(HeaderName::from_static(name), value);
-            }
-        }
-        if let Ok(value) = HeaderValue::from_str(traceparent) {
-            head.headers.insert(TRACEPARENT, value);
-        }
+        event_of.add(&mut head.headers, &event, "http.request");
         if let Some(caller) = &caller {
             if let Ok(value) = HeaderValue::from_str(caller.as_str()) {
                 head.headers.insert("ce-caller", value);
             }
         }
-        if let Some((name, value)) = signed(state, &about) {
-            head.headers.insert(name, value);
+        if let Some((authorizer, said)) = said {
+            tell(&mut head.headers, route, authorizer, said);
         }
-        let token = config.roundhouse.token.as_ref();
-        if let Some(value) = token.and_then(|token| HeaderValue::from_str(token).ok()) {
-            head.headers.insert(ROUNDHOUSE_TOKEN, value);
-        }
-        call(state, config, route, head, body, received).await
+        sign(state, config, &about, &mut head.headers);
+        let deadline = record.started + route.timeout;
+        call(state, config, route, head, body, received, deadline).await
     };
     if response.headers().contains_key(REFUSED) {
         say(state, &about, trace, &event, &response);
@@ -632,14 +634,14 @@ fn closing(mut response: Response<Reply>) -> Response<Reply> {
 }
 
 /// Where roundhouse takes the request of a route.
-fn target(url: &Uri, route: &Route, uri: &Uri) -> Option<Uri> {
+fn target(url: &Uri, route: &Route, function: &str, uri: &Uri) -> Option<Uri> {
     let base = url.path().trim_end_matches('/');
     let tenant = match route.tenant.as_str() {
         DEFAULT => String::new(),
         tenant => format!("/tenants/{tenant}"),
     };
     let rest = uri.path_and_query().map_or("/", PathAndQuery::as_str);
-    let target = format!("{base}{tenant}/functions/{}{rest}", route.to);
+    let target = format!("{base}{tenant}/functions/{function}{rest}");
     let mut parts = url.clone().into_parts();
     parts.path_and_query = Some(target.parse().ok()?);
     Uri::from_parts(parts).ok()
@@ -652,12 +654,12 @@ async fn call(
     head: http::request::Parts,
     body: Incoming,
     received: Arc<Mutex<Received>>,
+    deadline: Instant,
 ) -> Response<Reply> {
     let failed = || refuse(StatusCode::BAD_GATEWAY, "failed", "the request failed");
-    let Some(uri) = target(&config.roundhouse.url, route, &head.uri) else {
+    let Some(uri) = target(&config.roundhouse.url, route, &route.to, &head.uri) else {
         return failed();
     };
-    let deadline = Instant::now() + route.timeout;
     let length = body.size_hint();
     let shared = Arc::new(Mutex::new(body));
     let upload = || Upload {
@@ -668,22 +670,7 @@ async fn call(
         pause: Box::pin(sleep(BODY_PAUSE)),
         whole: Box::pin(sleep(BODY_TIMEOUT)),
     };
-    let reach = Instant::now() + REACH;
-    let send = async {
-        loop {
-            let mut request = Request::new(upload());
-            *request.method_mut() = head.method.clone();
-            *request.uri_mut() = uri.clone();
-            *request.headers_mut() = head.headers.clone();
-            match state.client.request(request).await {
-                // Nothing was sent, so it is safe to try again.
-                Err(problem) if problem.is_connect() && Instant::now() < reach => {
-                    sleep(Duration::from_millis(100)).await;
-                }
-                other => break other,
-            }
-        }
-    };
+    let send = send(state, &head.method, &uri, &head.headers, upload);
     let result = tokio::time::timeout_at(deadline, send).await;
     let problem = lock(&received).problem;
     if let Some(problem) = problem {
@@ -754,6 +741,209 @@ async fn call(
         record: None,
     };
     Response::from_parts(parts, reply)
+}
+
+/// Sends a request to roundhouse, and again while it cannot be reached.
+async fn send<B>(
+    state: &State,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: impl Fn() -> B,
+) -> Result<Response<Incoming>, hyper_util::client::legacy::Error>
+where
+    B: Body<Data = Bytes, Error = Problem> + Send + Unpin + 'static,
+{
+    let reach = Instant::now() + REACH;
+    loop {
+        let mut request = Request::new(Box::new(body()) as Sent);
+        *request.method_mut() = method.clone();
+        *request.uri_mut() = uri.clone();
+        *request.headers_mut() = headers.clone();
+        match state.client.request(request).await {
+            // Nothing was sent, so it is safe to try again.
+            Err(problem) if problem.is_connect() && Instant::now() < reach => {
+                sleep(Duration::from_millis(100)).await;
+            }
+            other => break other,
+        }
+    }
+}
+
+/// What the route's authorizer says of a request, or the answer that refuses it.
+async fn decide(
+    state: &State,
+    config: &Config,
+    authorizer: &Authorizer,
+    event_of: &EventOf<'_>,
+    label: &str,
+    head: &http::request::Parts,
+) -> Result<Verdict, Box<Response<Reply>>> {
+    let route = event_of.route;
+    let about = format!("gatehouse:{}:route/{}", route.tenant, route.name);
+    let mut headers = head.headers.clone();
+    forward::request(&mut headers);
+    let named = |name: &String| {
+        let values = headers.get_all(name.as_str()).iter();
+        values.map(HeaderValue::as_bytes).collect::<Vec<_>>()
+    };
+    let identity: Vec<Vec<&[u8]>> = authorizer.identity.iter().map(named).collect();
+    let missing = |values: &Vec<&[u8]>| values.iter().all(|value| value.is_empty());
+    if identity.iter().any(missing) {
+        return Err(no(401, "a header of `identity` is missing"));
+    }
+    let key = (!authorizer.keep.is_zero()).then(|| {
+        let path = head.uri.path_and_query().map(PathAndQuery::as_str);
+        let of = (label, &authorizer.function, head.method.as_str(), path);
+        state.kept.key(&(of, &identity))
+    });
+    if let Some(verdict) = key.and_then(|key| state.kept.get(key)) {
+        return allowed(verdict);
+    }
+
+    // A budget of its own: strangers cannot start it without end, or use up that of the route.
+    let budget = format!("{label} authorizer");
+    if let Err(wait) = state.rates.take(&budget, None, route.rate.all) {
+        return Err(Box::new(too_fast(state, label, wait)));
+    }
+    let Some(_places) = state.asking.enter(route, config.server.max_concurrency) else {
+        state.metrics.busy(label);
+        return Err(Box::new(busy("too many requests are being checked")));
+    };
+    state.metrics.asked(label);
+
+    let failed = |reason: String| {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        let mut response = refuse(status, "unavailable", "try again later");
+        let reason = format!("authorizer `{}`: {reason}", authorizer.function);
+        response.extensions_mut().insert(Reason(reason));
+        Box::new(response)
+    };
+    let url = &config.roundhouse.url;
+    let Some(uri) = target(url, route, &authorizer.function, &head.uri) else {
+        return Err(failed("its address cannot be made".into()));
+    };
+    event_of.add(&mut headers, &log::call_id(), "http.authorize");
+    sign(state, config, &about, &mut headers);
+    let answered = async {
+        let empty = || Full::<Bytes>::default().map_err(|never| match never {});
+        let response = send(state, &head.method, &uri, &headers, empty).await;
+        let response = response.map_err(|problem| telegraph::client::describe(&problem))?;
+        let (parts, body) = response.into_parts();
+        // Read to the end, so that the connection can be used again.
+        let _ = Limited::new(body, 64 << 10).collect().await;
+        if let Some(word) = parts.headers.get(ROUNDHOUSE_REFUSED) {
+            let word = word.to_str().unwrap_or_default();
+            return Err(format!("roundhouse refused: {word}"));
+        }
+        authorizer::verdict(parts.status, &parts.headers)
+    };
+    let until = Instant::now() + authorizer.timeout.min(route.timeout);
+    let answered = tokio::time::timeout_at(until, answered).await;
+    let verdict = answered
+        .map_err(|_| failed("it took too long".into()))?
+        .map_err(failed)?;
+    if let Some(key) = key {
+        state.kept.put(key, verdict.clone(), authorizer.keep);
+    }
+    allowed(verdict)
+}
+
+fn allowed(verdict: Verdict) -> Result<Verdict, Box<Response<Reply>>> {
+    match verdict {
+        Verdict::Refused(status) => Err(no(status, "the authorizer said no")),
+        allowed => Ok(allowed),
+    }
+}
+
+/// A refusal with 401 or 403, in gatehouse's own words.
+fn no(status: u16, reason: &str) -> Box<Response<Reply>> {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+    let mut response = refuse(status, "not-allowed", "not allowed");
+    response.extensions_mut().insert(Reason(reason.into()));
+    Box::new(response)
+}
+
+fn busy(text: &str) -> Response<Reply> {
+    let mut response = refuse(StatusCode::SERVICE_UNAVAILABLE, "busy", text);
+    let headers = response.headers_mut();
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+/// Tells a function who its authorizer says calls it.
+fn tell(headers: &mut HeaderMap, route: &Route, authorizer: &Authorizer, said: Verdict) {
+    let Verdict::Allowed { user, context } = said else {
+        return;
+    };
+    if let Some(user) = user {
+        let (tenant, function) = (&route.tenant, &authorizer.function);
+        let issuer = format!("gatehouse:{tenant}:authorizer/{function}");
+        if let Ok(issuer) = HeaderValue::from_str(&issuer) {
+            headers.insert("ce-userissuer", issuer);
+            headers.insert("ce-user", user);
+        }
+    }
+    if let Some(context) = context {
+        headers.insert("ce-context", context);
+    }
+}
+
+/// What a request says about itself once it is an event.
+struct EventOf<'a> {
+    route: &'a Route,
+    host: &'a str,
+    proto: &'static str,
+    client: String,
+    traceparent: &'a str,
+}
+
+impl EventOf<'_> {
+    fn add(&self, headers: &mut HeaderMap, id: &str, kind: &str) {
+        // What the client wrote of these goes first.
+        forward::request(headers);
+        let time = log::Line::about("").format(SystemTime::now(), "");
+        let time = time.split(' ').next().unwrap_or_default();
+        let source = format!("/gatehouse/{}/{}", self.route.tenant, self.route.name);
+        let added = [
+            ("ce-specversion", "1.0"),
+            ("ce-id", id),
+            ("ce-source", &source),
+            ("ce-type", kind),
+            ("ce-time", time),
+            ("x-forwarded-for", &self.client),
+            ("x-forwarded-proto", self.proto),
+            ("x-forwarded-host", self.host),
+        ];
+        for (name, value) in added {
+            if let Ok(value) = HeaderValue::from_str(value) {
+                headers.insert(HeaderName::from_static(name), value);
+            }
+        }
+        if let Ok(value) = HeaderValue::from_str(self.traceparent) {
+            headers.insert(TRACEPARENT, value);
+        }
+    }
+}
+
+/// How the client reached the proxy in front, if there is one whose word counts.
+fn proto_of(headers: &HeaderMap, trusted: bool) -> &'static str {
+    let proto = headers.get("x-forwarded-proto");
+    match proto.filter(|value| trusted && value.as_bytes() == b"https") {
+        Some(_) => "https",
+        None => "http",
+    }
+}
+
+/// What lets roundhouse take the call.
+fn sign(state: &State, config: &Config, about: &str, headers: &mut HeaderMap) {
+    if let Some((name, value)) = signed(state, about) {
+        headers.insert(name, value);
+    }
+    let token = config.roundhouse.token.as_ref();
+    if let Some(value) = token.and_then(|token| HeaderValue::from_str(token).ok()) {
+        headers.insert(ROUNDHOUSE_TOKEN, value);
+    }
 }
 
 /// roundhouse's own answers are about what is between it and us, so the client gets ours.
