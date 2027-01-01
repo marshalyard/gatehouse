@@ -473,3 +473,26 @@ fn paths_that_are_refused() {
         assert!(problems.contains(expected), "{to}: {problems}");
     }
 }
+
+/// YAML 1.2, which OpenAPI means, has no other words for true and false than these two.
+#[tokio::test]
+async fn words_such_as_n_and_yes_are_texts() {
+    let document = r#"
+openapi: 3.1.0
+info: { title: Words, version: "1" }
+paths:
+  /a:
+    get:
+      operationId: a
+      x-marshalyard: { function: web, access: public }
+      parameters:
+        - { name: n, in: query, required: true, schema: { enum: [yes, no, on, off, y] } }
+        - { name: on, in: query, schema: { type: boolean, const: true } }
+"#;
+    let (_folder, rest) = write(document, "", NONE);
+    let gate = start_with("", &rest).await;
+    for (query, status) in [("n=yes", 200), ("n=off&on=true", 200), ("n=true", 400)] {
+        let got = ask(&gate, "GET", &format!("/a?{query}"), "", "").await;
+        assert_eq!(got.status, status, "{query}: {}", got.body);
+    }
+}

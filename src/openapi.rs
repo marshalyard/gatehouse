@@ -105,9 +105,11 @@ impl Document {
             all.problems.push("is larger than 512 KiB".into());
             return all;
         }
-        match telegraph::config::parse::<Value>(text) {
+        // OpenAPI means YAML 1.2: `n`, `no` and `on` are texts. Snippets would quote the file.
+        let options = serde_saphyr::options! { with_snippet: false, strict_booleans: true };
+        match serde_saphyr::from_str_with_options::<Value>(text, options) {
             Ok(document) => all.document(&document, prefix),
-            Err(problems) => all.problems.push(problems.to_string()),
+            Err(problem) => all.problems.push(problem.to_string()),
         }
         all
     }
