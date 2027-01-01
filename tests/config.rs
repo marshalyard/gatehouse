@@ -118,3 +118,32 @@ fn a_route_for_accounts_needs_stationmaster() {
     assert!(problems.contains("stationmaster"), "{problems}");
     assert!(with_route(&route.replace("access: stationmaster", "access: function")).is_ok());
 }
+
+#[test]
+fn limits_and_browsers_are_written_clearly_or_not_at_all() {
+    for good in [
+        "rate: { per_client: 5/s, all: 100/m }",
+        "allow_from: ['10.0.0.0/8']",
+        "cors: { origins: ['*'] }",
+        "cors: { origins: ['http://localhost:3000'], credentials: true }",
+    ] {
+        with_route(&format!("{GOOD}, {good}")).unwrap();
+    }
+    for bad in [
+        "rate: { per_client: 0/s }",
+        "rate: { per_client: 5 }",
+        "rate: { per_client: 5/d }",
+        "rate: { each: 5/s }",
+        "allow_from: []",
+        "allow_from: ['anyone']",
+        "cors: { origins: [] }",
+        "cors: { origins: ['shop.example'] }",
+        "cors: { origins: ['https://shop.example/'] }",
+        "cors: { origins: ['null'] }",
+        // Any page could then act as whoever is signed in.
+        "cors: { origins: ['*'], credentials: true }",
+        "cors: { origins: ['*'], headers: ['a b'] }",
+    ] {
+        assert!(with_route(&format!("{GOOD}, {bad}")).is_err(), "{bad}");
+    }
+}

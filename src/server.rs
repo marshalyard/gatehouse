@@ -3,14 +3,16 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context as Task, Poll};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use http::header::{ALLOW, CONNECTION, CONTENT_LENGTH, HOST, RETRY_AFTER};
+use http::header::{
+    ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CONNECTION, CONTENT_LENGTH, HOST, ORIGIN, RETRY_AFTER,
+};
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::Full;
@@ -32,9 +34,10 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, Instant, Sleep};
 
-use crate::config::{Access, Config, Route};
+use crate::config::{Access, Config, Network, Route};
 use crate::metrics::Metrics;
-use crate::{forward, route};
+use crate::rate::{self, Rates};
+use crate::{browser, forward, route};
 
 const CONNECTIONS: usize = 1024;
 const MANAGE_CONNECTIONS: usize = 16;
@@ -67,6 +70,7 @@ pub struct State {
     guard: Option<Arc<Guard>>,
     deletions: Deletions,
     lines: Lines,
+    rates: Rates,
 }
 
 impl State {
@@ -119,6 +123,7 @@ impl Server {
                 guard,
                 deletions,
                 lines: Lines::default(),
+                rates: Rates::default(),
             }),
         })
     }
@@ -210,6 +215,20 @@ struct Reason(String);
 
 fn operated(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>> {
     // It is ready as soon as it listens: its routes are read before that.
+    // What a proxy asks before it gets a certificate for a name.
+    if request.uri().path() == "/hosts" {
+        let config = state.config.get();
+        let query = request.uri().query().unwrap_or_default();
+        let name = query
+            .split('&')
+            .find_map(|part| part.strip_prefix("domain="));
+        let name = name.unwrap_or_default().to_ascii_lowercase();
+        let served = config.hosts.get(&name);
+        return match served.is_some_and(|tenant| !state.deletions.is_deleted(tenant)) {
+            true => answer(StatusCode::OK, "ok"),
+            false => answer(StatusCode::NOT_FOUND, "not served"),
+        };
+    }
     let metrics = || state.metrics.render(state.guard.as_deref());
     operate(request, || Ok(()), metrics)
         .unwrap_or_else(|| answer(StatusCode::NOT_FOUND, "not found"))
@@ -279,7 +298,7 @@ async fn handle(
 ) -> Response<Reply> {
     // Held until the end, so that a reload changes nothing half way.
     let config = state.config.get();
-    let (mut head, body) = request.into_parts();
+    let (head, body) = request.into_parts();
     let invalid = |text| refuse(StatusCode::BAD_REQUEST, "invalid", text);
     if head.uri.scheme().is_some() || head.uri.authority().is_some() {
         return invalid("the request line takes a path");
@@ -291,7 +310,17 @@ async fn handle(
     if !path.starts_with('/') || route::is_ambiguous(path) {
         return invalid("the path can be read in two ways");
     }
-    let route = match route::find(&config.routes, &host, path, &head.method) {
+    // A browser asks before it sends some requests, about the method that it means to use.
+    let asked = (head.method == Method::OPTIONS && head.headers.contains_key(ORIGIN))
+        .then(|| head.headers.get(ACCESS_CONTROL_REQUEST_METHOD))
+        .flatten()
+        .and_then(|method| Method::from_bytes(method.as_bytes()).ok());
+    let preflight = asked.filter(|method| {
+        let found = route::find(&config.routes, &host, path, method);
+        found.is_ok_and(|route| route.cors.is_some())
+    });
+    let method = preflight.as_ref().unwrap_or(&head.method);
+    let route = match route::find(&config.routes, &host, path, method) {
         Ok(route) if state.deletions.is_deleted(&route.tenant) => {
             return refuse(StatusCode::NOT_FOUND, "no-route", "not found");
         }
@@ -314,7 +343,46 @@ async fn handle(
         span.rename(format!("request {label}"));
         span.text("gatehouse.route", label.as_str());
     }
+    let origin = head.headers.get(ORIGIN).cloned();
+    let is_preflight = preflight.is_some();
+    let asked = Asked {
+        host,
+        label,
+        traceparent,
+        preflight,
+    };
+    let mut response = on_route(state, &config, route, asked, head, body).await;
+    // The answer to a preflight says it all already.
+    let answered = is_preflight && response.status() == StatusCode::NO_CONTENT;
+    if let Some(cors) = route.cors.as_ref().filter(|_| !answered) {
+        browser::mark(cors, origin.as_ref(), response.headers_mut());
+    }
+    response
+}
 
+/// What is known of a request once its route is found.
+struct Asked<'a> {
+    host: String,
+    label: String,
+    traceparent: &'a str,
+    /// The method that a browser asks about, if that is all it does.
+    preflight: Option<Method>,
+}
+
+async fn on_route(
+    state: &Arc<State>,
+    config: &Config,
+    route: &Route,
+    asked: Asked<'_>,
+    mut head: http::request::Parts,
+    body: Incoming,
+) -> Response<Reply> {
+    let Asked {
+        host,
+        label,
+        traceparent,
+        preflight,
+    } = asked;
     state.metrics.started(&label);
     let received = Arc::new(Mutex::new(Received::default()));
     let mut record = Record {
@@ -329,6 +397,29 @@ async fn handle(
     let event = log::call_id();
     let trace = traceparent.split('-').nth(1).unwrap_or_default();
     let about = format!("gatehouse:{}:route/{}", route.tenant, route.name);
+    let Some(peer) = head.extensions.get::<Peer>() else {
+        let text = "the caller has no address";
+        let mut response = refuse(StatusCode::BAD_REQUEST, "invalid", text);
+        response.body_mut().record = Some(record);
+        return response;
+    };
+    let (client, trusted) = forward::client(peer.0.ip(), &head.headers, &config.server.behind);
+    // Before anyone is asked who they are, so that guesses at a token are counted too.
+    if let Some(mut response) = turned_down(state, route, &label, client) {
+        say(state, &about, trace, &event, &response);
+        response.body_mut().record = Some(record);
+        return response;
+    }
+    if let (Some(method), Some(cors)) = (&preflight, &route.cors) {
+        let mut response = Response::new(Reply::own(Full::default()));
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        if let Some(origin) = head.headers.get(ORIGIN) {
+            browser::mark(cors, Some(origin), response.headers_mut());
+            browser::preflight(cors, origin, method, response.headers_mut());
+        }
+        response.body_mut().record = Some(record);
+        return response;
+    }
     let caller = match permitted(state, route, &mut head, &about, trace) {
         Ok(caller) => caller,
         Err(response) => {
@@ -338,6 +429,13 @@ async fn handle(
             return response;
         }
     };
+    // After that, so that strangers cannot use up what a route has for those who may call.
+    if let Err(wait) = state.rates.take(&label, None, route.rate.all) {
+        let mut response = too_fast(state, &label, wait);
+        say(state, &about, trace, &event, &response);
+        response.body_mut().record = Some(record);
+        return response;
+    }
     // Also where none is asked for: nobody's token of ours may reach the function.
     identity::take(&mut head.headers, false);
     let Some(places) = state.running.enter(route, config.server.max_concurrency) else {
@@ -360,10 +458,6 @@ async fn handle(
             "the body is too large",
         ))
     } else {
-        let (client, trusted) = match head.extensions.get::<Peer>() {
-            Some(peer) => forward::client(peer.0.ip(), &head.headers, &config.server.behind),
-            None => return invalid("the caller has no address"),
-        };
         let proto = head.headers.get("x-forwarded-proto");
         let proto = match proto.filter(|value| trusted && value.as_bytes() == b"https") {
             Some(_) => "https",
@@ -404,12 +498,41 @@ async fn handle(
         if let Some(value) = token.and_then(|token| HeaderValue::from_str(token).ok()) {
             head.headers.insert(ROUNDHOUSE_TOKEN, value);
         }
-        call(state, &config, route, head, body, received).await
+        call(state, config, route, head, body, received).await
     };
     if response.headers().contains_key(REFUSED) {
         say(state, &about, trace, &event, &response);
     }
     response.body_mut().record = Some(record);
+    response
+}
+
+/// The answer to a client that may not call this route now, or not at all.
+fn turned_down(
+    state: &State,
+    route: &Route,
+    label: &str,
+    client: IpAddr,
+) -> Option<Response<Reply>> {
+    let listed = |network: &Network| network.contains(client);
+    if !route.allow_from.is_empty() && !route.allow_from.iter().any(listed) {
+        let status = StatusCode::FORBIDDEN;
+        let mut response = refuse(status, "not-allowed", "not from this address");
+        let reason = Reason(format!("{client} is not in `allow_from`"));
+        response.extensions_mut().insert(reason);
+        return Some(response);
+    }
+    let of = Some(rate::client(client));
+    let wait = state.rates.take(label, of, route.rate.per_client).err()?;
+    Some(too_fast(state, label, wait))
+}
+
+fn too_fast(state: &State, label: &str, wait: u64) -> Response<Reply> {
+    state.metrics.limited(label);
+    let status = StatusCode::TOO_MANY_REQUESTS;
+    let mut response = refuse(status, "rate", "too many requests");
+    let headers = response.headers_mut();
+    headers.insert(RETRY_AFTER, HeaderValue::from(wait));
     response
 }
 

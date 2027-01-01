@@ -18,6 +18,7 @@ roundhouse:
 defaults:                         # for each route
   timeout: 30s
   concurrency: 32
+  rate: { per_client: 20/s, all: 200/s }   # /s, /m or /h
 # domain: apps.example            # gives each tenant <tenant>.apps.example too
 hosts:
   shop.example: { tenant: shop }  # a name has one tenant
@@ -30,6 +31,13 @@ tenants:
         methods: [GET, POST]      # all, if left out
         to: orders-api            # a function of this tenant
         access: public            # has to be written: public, function or stationmaster
+        # allow_from: [203.0.113.0/24]     # only these addresses, on top of `access`
+        # rate: { per_client: 5/s }
+        # cors:                            # which pages of other addresses may use it
+        #   origins: ['https://shop.example']
+        #   headers: [content-type, authorization]
+        #   credentials: false
+        #   max_age: 1h
 # tracing:
 #   endpoint: http://collector:4318/v1/traces
 #   sample: 0.1

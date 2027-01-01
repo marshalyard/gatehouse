@@ -21,6 +21,8 @@ pub struct Config {
     pub server: Server,
     pub roundhouse: Roundhouse,
     pub routes: Vec<Route>,
+    /// The names that are served, each with its tenant.
+    pub hosts: BTreeMap<String, String>,
     /// Where its key is kept, and the copy of the policies.
     pub storage: PathBuf,
     /// Who says who may call. Without it, only open routes are possible.
@@ -65,8 +67,58 @@ pub struct Route {
     /// A function of this tenant.
     pub to: String,
     pub access: Access,
+    /// The only addresses that may call. Any, if empty.
+    pub allow_from: Vec<Network>,
+    pub rate: Rate,
+    pub cors: Option<Cors>,
     pub timeout: Duration,
     pub concurrency: u32,
+}
+
+/// How fast a route may be asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    pub per_client: Limit,
+    pub all: Limit,
+}
+
+/// So many in a time, which may all come at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub count: u32,
+    pub per: Duration,
+}
+
+impl Limit {
+    pub fn a_second(self) -> f64 {
+        f64::from(self.count) / self.per.as_secs_f64()
+    }
+}
+
+fn limit(text: &str) -> Result<Limit, String> {
+    let (count, per) = text.split_once('/').unwrap_or((text, ""));
+    let per = match per {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return Err("must be such as 20/s, 100/m or 1000/h".into()),
+    };
+    let count = count.parse().ok().filter(|count| *count > 0);
+    Ok(Limit {
+        count: count.ok_or("needs a number above zero, as in 20/s")?,
+        per: Duration::from_secs(per),
+    })
+}
+
+/// Which pages of other addresses may use a route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cors {
+    /// In lowercase, or `*`.
+    pub origins: Vec<String>,
+    pub headers: Vec<String>,
+    /// Whether a page may send the user's cookies.
+    pub credentials: bool,
+    pub max_age: Option<Duration>,
 }
 
 /// Who may call a route.
@@ -179,6 +231,25 @@ struct RoundhouseFile {
 struct DefaultsFile {
     timeout: Option<String>,
     concurrency: Option<u32>,
+    rate: Option<RateFile>,
+}
+
+#[derive(Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RateFile {
+    per_client: Option<String>,
+    all: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorsFile {
+    origins: Vec<String>,
+    #[serde(default)]
+    headers: Vec<String>,
+    #[serde(default)]
+    credentials: bool,
+    max_age: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +276,9 @@ struct RouteFile {
     access: Option<String>,
     timeout: Option<String>,
     concurrency: Option<u32>,
+    allow_from: Option<Vec<String>>,
+    rate: Option<RateFile>,
+    cors: Option<CorsFile>,
 }
 
 /// Reads a config. `env` looks up environment variables.
@@ -214,15 +288,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
 
     let raw = file.server;
     let default = |port| SocketAddr::from(([0, 0, 0, 0], port));
-    let behind = raw.behind.iter().filter_map(|text| {
-        let network = Network::parse(text);
-        if network.is_none() {
-            let problem = format!("`{text}` is not an address or a network such as 10.0.0.0/8");
-            check.fail("server.behind", &problem);
-        }
-        network
-    });
-    let behind = behind.collect();
+    let behind = networks(&mut check, "server.behind", &raw.behind);
     let max_concurrency = raw.max_concurrency.unwrap_or(256);
     if !(2..=10_000).contains(&max_concurrency) {
         check.fail("server.max_concurrency", "must be from 2 to 10000");
@@ -271,6 +337,15 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         duration,
     );
     let concurrency = file.defaults.concurrency.unwrap_or(32);
+    let second = |count| Limit {
+        count,
+        per: Duration::from_secs(1),
+    };
+    let built_in = Rate {
+        per_client: second(20),
+        all: second(200),
+    };
+    let default_rate = rate(&mut check, "defaults", file.defaults.rate, built_in);
 
     let mut domain = file.domain;
     if let Some(name) = &mut domain {
@@ -300,6 +375,13 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         }
     }
 
+    // The names that the domain gives, beside those that are written.
+    let mut names = hosts.clone();
+    if let Some(domain) = &domain {
+        for tenant in file.tenants.keys() {
+            names.insert(format!("{tenant}.{domain}"), tenant.clone());
+        }
+    }
     let mut routes: Vec<Route> = Vec::new();
     for (tenant, file) in file.tenants {
         check.short_name(&format!("tenants.{tenant}"), &tenant);
@@ -355,6 +437,15 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             if concurrency == 0 {
                 check.fail(&format!("{at}.concurrency"), "must be at least 1");
             }
+            let allow_from = raw.allow_from.map(|raw| {
+                let field = format!("{at}.allow_from");
+                if raw.is_empty() {
+                    check.fail(&field, "must name an address, or be left out");
+                }
+                networks(&mut check, &field, &raw)
+            });
+            let cors = raw.cors.map(|raw| cors(&mut check, &at, raw));
+            let rate = rate(&mut check, &at, raw.rate, default_rate);
             let route = Route {
                 tenant: tenant.clone(),
                 name,
@@ -364,6 +455,9 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
                 methods,
                 to: raw.to,
                 access,
+                allow_from: allow_from.unwrap_or_default(),
+                rate,
+                cors,
                 timeout,
                 concurrency,
             };
@@ -382,6 +476,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         roundhouse: Roundhouse { url, token },
         routes,
         tracing,
+        hosts: names,
         storage,
         stationmaster,
         logbook,
@@ -390,6 +485,70 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         Some(config) => check.finish(config),
         // The mistake in the URL is among them.
         None => Err(check.finish(()).err().unwrap_or(Errors(Vec::new()))),
+    }
+}
+
+fn networks(check: &mut Check, field: &str, texts: &[String]) -> Vec<Network> {
+    let all = texts.iter().filter_map(|text| {
+        let network = Network::parse(text);
+        if network.is_none() {
+            let problem = format!("`{text}` is not an address or a network such as 10.0.0.0/8");
+            check.fail(field, &problem);
+        }
+        network
+    });
+    all.collect()
+}
+
+fn rate(check: &mut Check, at: &str, raw: Option<RateFile>, base: Rate) -> Rate {
+    let raw = raw.unwrap_or_default();
+    let field = format!("{at}.rate.per_client");
+    let per_client = check.value(&field, raw.per_client, base.per_client, limit);
+    let field = format!("{at}.rate.all");
+    let all = check.value(&field, raw.all, base.all, limit);
+    Rate { per_client, all }
+}
+
+fn cors(check: &mut Check, at: &str, raw: CorsFile) -> Cors {
+    let origins: Vec<String> = raw
+        .origins
+        .iter()
+        .map(|origin| origin.to_ascii_lowercase())
+        .collect();
+    let field = format!("{at}.cors.origins");
+    if origins.is_empty() {
+        check.fail(&field, "must name an origin, or `cors` be left out");
+    }
+    for origin in &origins {
+        let address = ["https://", "http://"]
+            .iter()
+            .find_map(|scheme| origin.strip_prefix(scheme));
+        let valid = |c: char| c.is_ascii_alphanumeric() || "-.:[]".contains(c);
+        let good = address.is_some_and(|a| !a.is_empty() && a.chars().all(valid));
+        if !good && origin != "*" {
+            let problem = format!("`{origin}` is not an origin such as https://shop.example, or *");
+            check.fail(&field, &problem);
+        }
+    }
+    // Any page could then act as whoever is signed in.
+    if raw.credentials && origins.iter().any(|origin| origin == "*") {
+        check.fail(&field, "cannot be `*` together with `credentials`");
+    }
+    for header in &raw.headers {
+        if http::HeaderName::from_bytes(header.as_bytes()).is_err() {
+            let problem = format!("`{header}` is not the name of a header");
+            check.fail(&format!("{at}.cors.headers"), &problem);
+        }
+    }
+    let max_age = raw.max_age.map(|age| {
+        let field = format!("{at}.cors.max_age");
+        check.value(&field, Some(age), Duration::ZERO, duration)
+    });
+    Cors {
+        origins,
+        headers: raw.headers,
+        credentials: raw.credentials,
+        max_age,
     }
 }
 

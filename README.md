@@ -5,7 +5,7 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 The API gateway: it gives a function a public address. Its
 [design](https://marshalyard.github.io/docs/design/gatehouse.html) says where it is going.
 
-**So far (steps 1 and 2):** routes from a config file, open to anyone or only to whom stationmaster's policies let. A
+**So far (steps 1 to 3, without TLS):** routes from a config file, open to anyone or only to whom stationmaster's policies let. A
 function gets each request as an event, as it does from pointsman.
 
 ## Use
@@ -20,6 +20,12 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
 
 - **`access` has to be written** for each route: `public` and `function` are open to anyone (`function` says that the
   function checks), and `stationmaster` needs `gatehouse:CallRoute` on `gatehouse:<tenant>:route/<name>`.
+- **Rates:** by default a client may ask a route 20 times a second, and all together 200 times. A client is an IPv4
+  address, or the first 64 bits of an IPv6 one. Behind a proxy that is not in `server.behind`, everyone is one client.
+- **`allow_from`** limits a route to addresses, and **`cors`** says which pages of other addresses may use it;
+  gatehouse then answers the browser's `OPTIONS` itself, without starting the function.
+- **For a proxy that gets certificates on demand,** `server.manage` answers `/hosts?domain=…` with `200` for a name
+  that is served.
 - **No TLS:** put a proxy such as Caddy in front before anyone outside reaches it, and name its network in
   `server.behind`.
 - **A route** takes a host of its tenant, a path that is exact or ends in `/*`, and methods. The function gets the
@@ -49,18 +55,19 @@ function's, has `Gatehouse-Refused` too:
 | Status | `Gatehouse-Refused` | |
 |---|---|---|
 | 400 | `invalid` | no single `Host`, or a path that could be read in two ways |
-| 401, 403 | `not-allowed` | no valid token, or no policy allows it |
+| 401, 403 | `not-allowed` | no valid token, no policy allows it, or not an address in `allow_from` |
 | 404 | `no-route` | no such host or path |
 | 405 | `method` | the path's routes take other methods |
 | 408 | `slow` | the body took too long |
 | 413 | `too-large` | the body is too large |
 | 502 | `failed` | roundhouse refused the call, or the function's answer could not be passed on |
+| 429 | `rate` | too many requests; `Retry-After` says when |
 | 503 | `busy`, `unavailable` | too many requests at once; roundhouse cannot be reached; or no permissions were received yet |
 | 504 | `timeout` | the route's `timeout` passed |
 
 ## Operation
 
-`server.manage` answers `/healthz`, `/readyz` and `/metrics`. Publish only `server.listen`.
+`server.manage` answers `/healthz`, `/readyz`, `/metrics` and `/hosts`. Publish only `server.listen`.
 
 ## Development
 

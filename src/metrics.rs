@@ -18,6 +18,7 @@ struct Route {
     count: u64,
     running: u64,
     busy: u64,
+    limited: u64,
     cut_off: u64,
     bytes_in: u64,
     bytes_out: u64,
@@ -48,6 +49,10 @@ impl Metrics {
 
     pub fn busy(&self, route: &str) {
         self.all().routes.entry(route.into()).or_default().busy += 1;
+    }
+
+    pub fn limited(&self, route: &str) {
+        self.all().routes.entry(route.into()).or_default().limited += 1;
     }
 
     pub fn cut_off(&self, route: &str) {
@@ -114,12 +119,18 @@ impl Metrics {
             text.sample(count, &label(name), route.count);
         }
         type Of = fn(&Route) -> u64;
-        let simple: [(&str, &str, &str, Of); 3] = [
+        let simple: [(&str, &str, &str, Of); 4] = [
             (
                 "gatehouse_requests_running",
                 "gauge",
                 "Requests in progress.",
                 |r| r.running,
+            ),
+            (
+                "gatehouse_limited_total",
+                "counter",
+                "Refused as they came too fast.",
+                |r| r.limited,
             ),
             (
                 "gatehouse_busy_total",

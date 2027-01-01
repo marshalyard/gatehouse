@@ -79,6 +79,18 @@ async fn roundhouse(request: Request<Incoming>, calls: Calls) -> Reply {
     if last == "slow" {
         tokio::time::sleep(Duration::from_millis(600)).await;
     }
+    if last == "cors" {
+        let mut reply = answer(StatusCode::OK, "from the function");
+        let any = HeaderValue::from_static("*");
+        reply
+            .headers_mut()
+            .insert("access-control-allow-origin", any);
+        let yes = HeaderValue::from_static("true");
+        reply
+            .headers_mut()
+            .insert("access-control-allow-credentials", yes);
+        return reply;
+    }
     if last == "huge" {
         return answer(StatusCode::OK, &"x".repeat(11 << 20));
     }
