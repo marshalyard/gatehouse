@@ -3,25 +3,9 @@
 //! What is not known here is refused when the document is loaded, so that no rule is taken for one
 //! that holds.
 
-use std::cmp::Ordering;
+use serde_json::{Number, Value};
 
-use regex::Regex;
-use serde_json::{Map, Number, Value};
-
-use crate::pattern;
-
-/// Keywords that only describe. `format` is one: it checks nothing.
-const NOTES: [&str; 9] = [
-    "title",
-    "description",
-    "default",
-    "example",
-    "examples",
-    "format",
-    "deprecated",
-    "readOnly",
-    "writeOnly",
-];
+use crate::checker::{Checker, NOTES};
 
 #[derive(Debug)]
 pub enum Schema {
@@ -43,41 +27,32 @@ enum Kind {
     Boolean,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Scalar {
     kind: Kind,
-    one_of: Option<Vec<Value>>,
-    min_length: Option<u64>,
-    max_length: Option<u64>,
-    pattern: Option<Regex>,
-    minimum: Option<Number>,
-    above: Option<Number>,
-    maximum: Option<Number>,
-    below: Option<Number>,
-    multiple_of: Option<f64>,
+    checker: Checker,
 }
 
-/// Follows `$ref` to what `components.schemas` has.
-fn resolve<'a>(
-    schema: &'a Value,
-    components: Option<&'a Value>,
-) -> Result<&'a Map<String, Value>, String> {
+/// Follows `$ref` to what `components.schemas` has, while it stands alone.
+fn resolve<'a>(root: &'a Value, schema: &'a Value) -> Result<&'a Value, String> {
     let mut schema = schema;
     // A circle of references ends here too.
     for _ in 0..32 {
         let map = schema.as_object().ok_or("a schema must be a map")?;
         let Some(reference) = map.get("$ref") else {
-            return Ok(map);
+            return Ok(schema);
         };
         let beside = |key: &str| key != "$ref" && !NOTES.contains(&key) && !key.starts_with("x-");
         if map.keys().any(|key| beside(key)) {
-            return Err("`$ref` cannot have other rules beside it".into());
+            return Ok(schema);
         }
         let name = reference.as_str().unwrap_or_default();
         let name = name
             .strip_prefix("#/components/schemas/")
             .ok_or("`$ref` must begin with #/components/schemas/")?;
-        let found = components.and_then(|all| all.get("schemas")?.get(name));
+        let found = root
+            .get("components")
+            .and_then(|all| all.get("schemas")?.get(name));
         schema = found.ok_or_else(|| format!("there is no schema `{name}`"))?;
     }
     Err("`$ref` leads in a circle".into())
@@ -90,16 +65,18 @@ fn whole(value: &Value, key: &str) -> Result<u64, String> {
 }
 
 impl Schema {
-    pub fn read(schema: &Value, components: Option<&Value>) -> Result<Self, String> {
-        let map = resolve(schema, components)?;
-        if map.get("type").and_then(Value::as_str) != Some("array") {
-            return Scalar::read(map).map(Self::One);
+    /// `schema` is in the document `root`.
+    pub fn read(root: &Value, schema: &Value) -> Result<Self, String> {
+        let schema = resolve(root, schema)?;
+        if schema.get("type").and_then(Value::as_str) != Some("array") {
+            return Scalar::read(root, schema).map(Self::One);
         }
-        let (mut items, mut least, mut most, mut unique) = (Scalar::default(), 0, None, false);
+        let map = schema.as_object().ok_or("a schema must be a map")?;
+        let (mut items, mut least, mut most, mut unique) = (Scalar::any(), 0, None, false);
         for (key, value) in map {
             match key.as_str() {
                 "type" => {}
-                "items" => items = Scalar::read(resolve(value, components)?)?,
+                "items" => items = Scalar::read(root, resolve(root, value)?)?,
                 "minItems" => least = whole(value, key)?,
                 "maxItems" => most = Some(whole(value, key)?),
                 "uniqueItems" => {
@@ -115,6 +92,13 @@ impl Schema {
             most,
             unique,
         })
+    }
+
+    pub fn weight(&self) -> usize {
+        match self {
+            Self::One(one) => one.checker.weight(),
+            Self::Many { items, .. } => items.checker.weight(),
+        }
     }
 
     /// Whether these texts are a value that fits. The reason never repeats them.
@@ -156,7 +140,18 @@ impl Schema {
 }
 
 impl Scalar {
-    fn read(map: &Map<String, Value>) -> Result<Self, String> {
+    /// A parameter that says nothing about its items.
+    fn any() -> Self {
+        let any = Value::Bool(true);
+        Self {
+            kind: Kind::Text,
+            checker: Checker::new(&any, &any).expect("`true` is a schema"),
+        }
+    }
+
+    /// `schema` is a map, in `root`.
+    fn read(root: &Value, schema: &Value) -> Result<Self, String> {
+        let map = schema.as_object().ok_or("a schema must be a map")?;
         let kind = match map.get("type") {
             None => Kind::Text,
             Some(value) => match value.as_str() {
@@ -167,10 +162,6 @@ impl Scalar {
                 _ => return Err(format!("the type {value} is not checked in a parameter")),
             },
         };
-        let mut scalar = Self {
-            kind,
-            ..Self::default()
-        };
         let text = kind == Kind::Text;
         let numeric = matches!(kind, Kind::Integer | Kind::Number);
         let fits = |value: &Value| match kind {
@@ -178,47 +169,32 @@ impl Scalar {
             Kind::Integer | Kind::Number => value.is_number(),
             Kind::Boolean => value.is_boolean(),
         };
-        let number = |value: &Value, key: &str| match value {
-            Value::Number(number) => Ok(Some(number.clone())),
-            _ => Err(format!("`{key}` must be a number")),
-        };
         for (key, value) in map {
-            match key.as_str() {
-                "type" => {}
+            // A rule that can never apply to the type is a mistake of the author.
+            let applies = match key.as_str() {
+                "minLength" | "maxLength" | "pattern" => text,
+                "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {
+                    numeric
+                }
                 "enum" | "const" => {
-                    let all = match value {
-                        Value::Array(all) if key == "enum" => all.clone(),
-                        _ if key == "const" => vec![value.clone()],
-                        _ => return Err("`enum` must be a list".into()),
-                    };
+                    let all = value.as_array().filter(|_| key == "enum");
+                    let all = all.map_or(std::slice::from_ref(value), Vec::as_slice);
                     if !all.iter().all(fits) {
                         return Err(format!("`{key}` has a value that is not of the `type`"));
                     }
-                    // With both, a value has to be in both.
-                    match &mut scalar.one_of {
-                        Some(before) => before.retain(|one| all.contains(one)),
-                        None => scalar.one_of = Some(all),
-                    }
+                    true
                 }
-                "minLength" if text => scalar.min_length = Some(whole(value, key)?),
-                "maxLength" if text => scalar.max_length = Some(whole(value, key)?),
-                "pattern" if text => {
-                    let pattern = value.as_str().ok_or("`pattern` must be a text")?;
-                    scalar.pattern = Some(pattern::compile(pattern)?);
-                }
-                "minimum" if numeric => scalar.minimum = number(value, key)?,
-                "maximum" if numeric => scalar.maximum = number(value, key)?,
-                "exclusiveMinimum" if numeric => scalar.above = number(value, key)?,
-                "exclusiveMaximum" if numeric => scalar.below = number(value, key)?,
-                "multipleOf" if numeric => {
-                    let of = value.as_f64().filter(|of| *of > 0.0);
-                    scalar.multiple_of = Some(of.ok_or("`multipleOf` must be above zero")?);
-                }
-                other if NOTES.contains(&other) || other.starts_with("x-") => {}
-                other => return Err(format!("`{other}` is not checked for this type")),
+                "type" | "allOf" | "anyOf" | "oneOf" | "not" | "$ref" => true,
+                other => NOTES.contains(&other) || other.starts_with("x-"),
+            };
+            if !applies {
+                return Err(format!("`{key}` is not checked for this type"));
             }
         }
-        Ok(scalar)
+        Ok(Self {
+            kind,
+            checker: Checker::new(root, schema)?,
+        })
     }
 
     fn check(&self, text: &str) -> Result<Value, String> {
@@ -231,45 +207,8 @@ impl Scalar {
             },
             Kind::Integer | Kind::Number => Value::Number(self.number(text)?),
         };
-        let listed = |all: &Vec<Value>| {
-            all.iter().any(|one| match (one, &value) {
-                (Value::Number(one), Value::Number(value)) => compare(value, one).is_eq(),
-                _ => *one == value,
-            })
-        };
-        if self.one_of.as_ref().is_some_and(|all| !listed(all)) {
-            return Err("must be one of the listed values".into());
-        }
-        let length = text.chars().count() as u64;
-        if self.min_length.is_some_and(|least| length < least) {
-            return Err("is too short".into());
-        }
-        if self.max_length.is_some_and(|most| length > most) {
-            return Err("is too long".into());
-        }
-        if self.pattern.as_ref().is_some_and(|p| !p.is_match(text)) {
-            return Err("does not fit the pattern".into());
-        }
-        if let Value::Number(number) = &value {
-            let is = |bound: &Option<Number>, wrong: fn(Ordering) -> bool| {
-                bound
-                    .as_ref()
-                    .is_some_and(|bound| wrong(compare(number, bound)))
-            };
-            if is(&self.minimum, Ordering::is_lt) || is(&self.above, Ordering::is_le) {
-                return Err("is too small".into());
-            }
-            if is(&self.maximum, Ordering::is_gt) || is(&self.below, Ordering::is_ge) {
-                return Err("is too large".into());
-            }
-            if let Some(of) = self.multiple_of {
-                let times = number.as_f64().unwrap_or(f64::NAN) / of;
-                // 12.34 / 0.01 is not quite 1234.
-                if (times - times.round()).abs() > 1e-9 * times.abs().max(1.0) {
-                    return Err("is not a multiple of `multipleOf`".into());
-                }
-            }
-        }
+        let checked = self.checker.check(&value);
+        checked.map_err(|wrong| wrong.line().trim_start_matches(": ").to_string())?;
         Ok(value)
     }
 
@@ -289,23 +228,5 @@ impl Scalar {
             return Err(wrong());
         }
         Ok(number)
-    }
-}
-
-/// Whole numbers exactly, others as floating point.
-fn compare(one: &Number, other: &Number) -> Ordering {
-    let whole = |n: &Number| {
-        n.as_i64()
-            .map(i128::from)
-            .or_else(|| n.as_u64().map(i128::from))
-    };
-    match (whole(one), whole(other)) {
-        (Some(one), Some(other)) => one.cmp(&other),
-        _ => {
-            let float = |n: &Number| n.as_f64().unwrap_or(f64::NAN);
-            float(one)
-                .partial_cmp(&float(other))
-                .unwrap_or(Ordering::Less)
-        }
     }
 }

@@ -4,7 +4,10 @@ mod common;
 
 use common::*;
 use gatehouse::config::{self, Config};
+use std::time::Duration;
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 
 const CATALOG: &str = r##"
 openapi: 3.1.0
@@ -368,8 +371,18 @@ fn documents_that_are_refused() {
         ("name: X-Version", "name: X-Forwarded-For", "not passed on"),
         (
             "content: { application/json: {}, \"image/*\": {} }",
-            "content: { application/json: { schema: { type: object } } }",
-            "schema",
+            "content: { \"image/*\": { schema: { type: object } } }",
+            "only JSON",
+        ),
+        (
+            "content: { application/json: {}, \"image/*\": {} }",
+            "content: { application/json: { schema: { type: object, patternProperties: {} } } }",
+            "patternProperties",
+        ),
+        (
+            "content: { application/json: {}, \"image/*\": {} }",
+            "content: { application/json: { schema: { $ref: \"#/components/schemas/Gone\" } } }",
+            "Gone",
         ),
         (
             "operationId: newItem",
@@ -495,4 +508,242 @@ paths:
         let got = ask(&gate, "GET", &format!("/a?{query}"), "", "").await;
         assert_eq!(got.status, status, "{query}: {}", got.body);
     }
+}
+
+const ITEMS: &str = r##"
+openapi: 3.1.0
+info: { title: Items, version: "1" }
+x-marshalyard: { function: items }
+paths:
+  /items:
+    post:
+      operationId: add
+      x-marshalyard: { access: public }
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/Item" } }
+          application/merge-patch+json: { schema: { type: object } }
+          text/plain: {}
+components:
+  schemas:
+    Item:
+      type: object
+      required: [name, price]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 20 }
+        price: { type: integer, minimum: 0 }
+        parts: { type: array, items: { $ref: "#/components/schemas/Item" } }
+        labels: { type: object, additionalProperties: { type: string } }
+"##;
+
+async fn items(server: &str) -> Gate {
+    let (_folder, rest) = write(ITEMS, "", NONE);
+    start_with(server, &rest).await
+}
+
+async fn post(gate: &Gate, headers: &str, body: &str) -> Got {
+    ask(gate, "POST", "/items", headers, body).await
+}
+
+const JSON: &str = "content-type: application/json\r\n";
+
+#[tokio::test]
+async fn a_body_that_fits_reaches_the_function_as_it_was_sent() {
+    let gate = items("").await;
+    let body = "{ \"price\": 1.0,\n  \"name\": \"b\\u00e4r\", \"parts\": [{\"name\": \"a\", \"price\": 0}] }";
+    let got = post(&gate, JSON, body).await;
+    assert_eq!(got.status, 200, "{}", got.body);
+    assert_eq!(gate.calls.last().body, body.as_bytes());
+
+    // In parts, as a client may send it.
+    let head = "POST /items HTTP/1.1\r\nhost: shop.example\r\nconnection: close\r\n";
+    let request = format!(
+        "{head}{JSON}transfer-encoding: chunked\r\n\r\n8\r\n{{\"name\":\r\ne\r\n\"a\",\"price\":2}}\r\n0\r\n\r\n"
+    );
+    assert_eq!(raw(&gate.address, &request).await.status, 200);
+    assert_eq!(gate.calls.last().body, br#"{"name":"a","price":2}"#);
+}
+
+#[tokio::test]
+async fn a_body_that_does_not_fit_is_refused_and_not_repeated() {
+    let gate = items("").await;
+    let deep = format!("{}{}", "[".repeat(80), "]".repeat(80));
+    let cases = [
+        (r#"{"name":"a","price":-1}"#, "body /price: "),
+        (r#"{"name":"a","price":"S3CRET"}"#, "body /price: "),
+        (r#"{"name":"a"}"#, "body: needs `price`"),
+        (r#"{"name":"a","price":1,"S3CRET":1}"#, "body: "),
+        (
+            r#"{"name":"a","price":1,"labels":{"S3CRET":5}}"#,
+            "body /labels/*: ",
+        ),
+        (
+            r#"{"name":"a","price":1,"parts":[{"name":"a","price":1},{"name":""}]}"#,
+            "body /parts/1",
+        ),
+        // Programs disagree on which of the two counts.
+        (r#"{"name":"a","price":1,"price":-1}"#, "body: "),
+        (r#"{"name":"a","price":1} {}"#, "body: "),
+        ("{\"name\":", "body: "),
+        ("S3CRET", "body: "),
+        (deep.as_str(), "body: "),
+    ];
+    for (body, says) in cases {
+        let got = post(&gate, JSON, body).await;
+        assert_eq!(got.status, 400, "{body}");
+        assert_eq!(got.header("gatehouse-refused"), Some("invalid"));
+        assert!(got.body.starts_with(says), "{body}: {}", got.body);
+        assert!(!got.body.contains("S3CRET"), "{}", got.body);
+    }
+    assert!(gate.calls.all().is_empty());
+}
+
+#[tokio::test]
+async fn which_schema_counts_goes_by_the_type() {
+    let gate = items("").await;
+    for (headers, body, status) in [
+        ("content-type: application/merge-patch+json\r\n", "{}", 200),
+        (
+            "content-type: APPLICATION/JSON; charset=utf-8\r\n",
+            "{}",
+            400,
+        ),
+        ("content-type: text/plain\r\n", "not json", 200),
+        (
+            "content-type: application/json\r\ncontent-encoding: gzip\r\n",
+            "x",
+            415,
+        ),
+        (
+            "content-type: application/json\r\ncontent-encoding: identity\r\n",
+            "{\"name\":\"a\",\"price\":1}",
+            200,
+        ),
+        ("", "{}", 415),
+    ] {
+        let got = post(&gate, headers, body).await;
+        assert_eq!(got.status, status, "{headers}{body}: {}", got.body);
+    }
+    // A body in parts that has none is no body.
+    let head = "POST /items HTTP/1.1\r\nhost: shop.example\r\nconnection: close\r\n";
+    let request = format!("{head}{JSON}transfer-encoding: chunked\r\n\r\n0\r\n\r\n");
+    let got = raw(&gate.address, &request).await;
+    assert_eq!((got.status, got.body.as_str()), (400, "body: is missing"));
+}
+
+#[tokio::test]
+async fn a_body_that_is_checked_has_a_largest_size() {
+    let gate = items(", max_request_size: 1KiB").await;
+    let long = format!(r#"{{"name":"{}","price":1}}"#, "a".repeat(2000));
+    let got = post(&gate, JSON, &long).await;
+    assert_eq!(got.status, 413);
+    let head = "POST /items HTTP/1.1\r\nhost: shop.example\r\nconnection: close\r\n";
+    let request = format!(
+        "{head}{JSON}transfer-encoding: chunked\r\n\r\n7d0\r\n{}\r\n0\r\n\r\n",
+        "a".repeat(2000)
+    );
+    assert_eq!(raw(&gate.address, &request).await.status, 413);
+    assert!(gate.calls.all().is_empty());
+}
+
+#[tokio::test]
+async fn an_api_may_publish_its_document() {
+    let document = ITEMS.replace(
+        "x-marshalyard: { function: items }",
+        "x-marshalyard: { function: items, timeout: 9s }",
+    );
+    let (_folder, rest) = write(&document, ", path: /shop, publish: /openapi.json", NONE);
+    let gate = start_with("", &rest).await;
+    let got = ask(&gate, "GET", "/shop/openapi.json", "", "").await;
+    assert_eq!(got.status, 200);
+    assert!(
+        got.head.contains("content-type: application/json"),
+        "{}",
+        got.head
+    );
+    let published: serde_json::Value = serde_json::from_str(&got.body).unwrap();
+    assert_eq!(published["openapi"], "3.1.0");
+    assert_eq!(
+        published["components"]["schemas"]["Item"]["required"][0],
+        "name"
+    );
+    // The names of functions are the tenant's own business.
+    assert!(!got.body.contains("x-marshalyard"), "{}", got.body);
+    assert_eq!(
+        ask(&gate, "HEAD", "/shop/openapi.json", "", "")
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        ask(&gate, "POST", "/shop/openapi.json", "", "")
+            .await
+            .status,
+        405
+    );
+    assert_eq!(ask(&gate, "GET", "/openapi.json", "", "").await.status, 404);
+    assert!(gate.calls.all().is_empty());
+}
+
+#[test]
+fn where_a_document_is_published() {
+    for (api, says) in [
+        (", publish: openapi.json", "publish"),
+        (", publish: '/a/*'", "publish"),
+        (", publish: /items", "fits the same requests"),
+    ] {
+        let document = ITEMS.replace(
+            "    post:",
+            "    get: { operationId: list, x-marshalyard: { access: public } }\n    post:",
+        );
+        let problems = load(&document, api, NONE).err().unwrap_or_default();
+        assert!(problems.contains(says), "{api}: {problems}");
+    }
+}
+
+#[tokio::test]
+async fn a_parameter_may_combine_schemas() {
+    let document = ITEMS.replace(
+        "      operationId: add\n",
+        "      operationId: add\n      parameters: [{ name: limit, in: query, schema: { type: integer, allOf: [{ minimum: 1 }], not: { const: 7 } } }]\n",
+    );
+    let (_folder, rest) = write(&document, "", NONE);
+    let gate = start_with("", &rest).await;
+    for (limit, status) in [("3", 200), ("0", 400), ("7", 400)] {
+        let path = format!("/items?limit={limit}");
+        let got = ask(&gate, "POST", &path, JSON, r#"{"name":"a","price":1}"#).await;
+        assert_eq!(got.status, status, "{limit}: {}", got.body);
+    }
+}
+
+#[test]
+fn the_schemas_of_a_document_have_a_largest_size() {
+    // Small to write, and large to hold: each operation has its own copy.
+    let values: Vec<String> = (0..2000).map(|n| n.to_string()).collect();
+    let document = String::from("openapi: 3.1.0\ninfo: { title: Big, version: \"1\" }\nx-marshalyard: { function: big }\ncomponents:\n  schemas:\n");
+    let mut paths = String::from("paths:\n");
+    for n in 0..60 {
+        paths += &format!("  /p{n}:\n    post:\n      operationId: o{n}\n      x-marshalyard: {{ access: public }}\n      requestBody: {{ content: {{ application/json: {{ schema: {{ $ref: \"#/components/schemas/Big\" }} }} }} }}\n");
+    }
+    let values = values.join(",");
+    for big in [format!("enum: [{values}]"), format!("const: [{values}]")] {
+        let document = format!("{document}    Big: {{ {big} }}\n{paths}");
+        let problems = load(&document, "", NONE).err().unwrap_or_default();
+        assert!(problems.contains("too large"), "{problems}");
+    }
+}
+
+#[tokio::test]
+async fn an_upload_that_is_checked_counts_as_running() {
+    let gate = items(", max_concurrency: 2").await;
+    // Half of the two is all that a tenant may have.
+    let mut slow = TcpStream::connect(&gate.address).await.unwrap();
+    let head =
+        format!("POST /items HTTP/1.1\r\nhost: shop.example\r\n{JSON}content-length: 20\r\n\r\n{{");
+    slow.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let got = post(&gate, JSON, r#"{"name":"a","price":1}"#).await;
+    assert_eq!(got.status, 503, "{}", got.body);
 }

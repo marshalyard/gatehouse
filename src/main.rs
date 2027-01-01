@@ -56,14 +56,16 @@ fn table(config: &Config) -> String {
             let names: Vec<&str> = methods.iter().map(|method| method.as_str()).collect();
             names.join(",")
         });
+        let to = match &route.document {
+            Some(_) => "its API's document".to_string(),
+            None => format!("{}/{}", route.tenant, route.to),
+        };
         table.push_str(&format!(
-            "{:<14} {} {}{}{below} -> {}/{}\n",
+            "{:<14} {} {}{}{below} -> {to}\n",
             route.access.name(),
             methods.as_deref().unwrap_or("*"),
             route.host,
             route.path,
-            route.tenant,
-            route.to,
         ));
     }
     if table.is_empty() {

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::{Method, Uri};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
@@ -82,6 +83,8 @@ pub struct Route {
     pub concurrency: u32,
     /// For an operation of an API, what is checked of its requests. Its path may have parameters.
     pub operation: Option<Arc<Operation>>,
+    /// An API's document, which gatehouse answers with itself. `to` is empty then.
+    pub document: Option<Bytes>,
 }
 
 /// How fast a route may be asked.
@@ -298,6 +301,8 @@ struct ApiFile {
     path: Option<String>,
     /// The file that holds the document.
     spec: String,
+    /// Where below `path` the document is given to anyone who asks.
+    publish: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -644,6 +649,7 @@ impl Shared<'_> {
             timeout,
             concurrency,
             operation: None,
+            document: None,
         }
     }
 
@@ -705,6 +711,26 @@ impl Shared<'_> {
             route.operation = Some(Arc::new(found.operation));
             add(check, routes, &at, route);
         }
+        let Some(path) = &raw.publish else {
+            return;
+        };
+        let field = format!("{at}.publish");
+        if !path.starts_with('/') || path.ends_with('/') || !route::is_plain(path) {
+            return check.fail(&field, "must be a path such as /openapi.json");
+        }
+        let fields = serde_json::json!({
+            "host": raw.host, "to": "document", "access": "public",
+            "path": "/", "methods": ["GET", "HEAD"],
+        });
+        let Ok(fields) = serde_json::from_value::<RouteFile>(fields) else {
+            return check.fail(&field, "cannot be served");
+        };
+        // No operation can have `~` in its name.
+        let mut route = self.route(check, &field, format!("{api}~document"), fields);
+        route.to.clear();
+        route.path = format!("{prefix}{path}");
+        route.document = Some(document.public.into());
+        add(check, routes, &field, route);
     }
 }
 

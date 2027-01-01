@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::header::{
-    ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CONNECTION, CONTENT_LENGTH, HOST, ORIGIN, RETRY_AFTER,
+    ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN,
+    RETRY_AFTER,
 };
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -35,9 +36,12 @@ use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, Instant, Sleep};
 
 use crate::authorizer::{self, Verdict};
+use crate::checker::{self, Checker};
 use crate::config::{Access, Authorizer, Config, Network, Route};
+use crate::held::{Held, Room};
 use crate::kept::Kept;
 use crate::metrics::Metrics;
+use crate::openapi::{Misfit, Operation};
 use crate::rate::{self, Rates};
 use crate::{browser, forward, route};
 
@@ -78,6 +82,7 @@ pub struct State {
     /// Authorizers that are being asked, counted apart from the requests that they let in.
     asking: Arc<Running>,
     kept: Kept,
+    held: Held,
 }
 
 impl State {
@@ -134,6 +139,7 @@ impl Server {
                 rates: Rates::default(),
                 asking: Arc::default(),
                 kept: Kept::default(),
+                held: Held::default(),
             }),
         })
     }
@@ -472,15 +478,30 @@ async fn on_route(
     }
     // Also where none is asked for: nobody's token of ours may reach the function.
     identity::take(&mut head.headers, false);
+    if let Some(document) = &route.document {
+        let mut response = Response::new(Reply::own(Full::new(document.clone())));
+        let json = HeaderValue::from_static("application/json");
+        response.headers_mut().insert(CONTENT_TYPE, json);
+        response.body_mut().record = Some(record);
+        return response;
+    }
+    let most = config.server.max_request_size as u64;
+    let too_large = || {
+        let status = StatusCode::PAYLOAD_TOO_LARGE;
+        closing(refuse(status, "too-large", "the body is too large"))
+    };
     // Only who may call learns what the document asks for.
+    let mut checker = None;
     if let Some(operation) = &route.operation {
         let has_body = !body.is_end_stream();
-        if let Err((status, word, text)) = operation.check(&route.path, &head, has_body) {
-            let mut response = refuse(status, word, &text);
-            response.extensions_mut().insert(Reason(text));
-            say(state, &about, trace, &event, &response);
-            response.body_mut().record = Some(record);
-            return response;
+        match operation.check(&route.path, &head, has_body) {
+            Ok(found) => checker = found.filter(|_| has_body),
+            Err(misfit) => {
+                let mut response = misfitting(misfit);
+                say(state, &about, trace, &event, &response);
+                response.body_mut().record = Some(record);
+                return response;
+            }
         }
     }
     let Some(places) = state.running.enter(route, config.server.max_concurrency) else {
@@ -492,32 +513,130 @@ async fn on_route(
     };
     record._places = places;
 
-    let most = config.server.max_request_size as u64;
-    let mut response = if body.size_hint().lower() > most {
-        closing(refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "too-large",
-            "the body is too large",
-        ))
-    } else {
-        event_of.add(&mut head.headers, &event, "http.request");
-        if let Some(caller) = &caller {
-            if let Ok(value) = HeaderValue::from_str(caller.as_str()) {
-                head.headers.insert("ce-caller", value);
+    // A body that has to be checked is read first. It counts as running, so that the slow uploads of
+    // one tenant's clients stay within that tenant's share.
+    let mut _room = None;
+    let content = match checker {
+        _ if body.size_hint().lower() > most => Err(too_large()),
+        None => Ok(Content::Streamed(body)),
+        Some(checker) => {
+            let room = _room.insert(state.held.room(&route.tenant));
+            let read = read(config, body, room, received.clone());
+            match read.await {
+                Ok(bytes) => {
+                    let operation = route.operation.as_ref();
+                    fits(operation, &checker, &bytes)
+                        .map(|()| Content::Held(bytes))
+                        .map_err(misfitting)
+                }
+                Err(response) => Err(*response),
             }
         }
-        if let Some((authorizer, said)) = said {
-            tell(&mut head.headers, route, authorizer, said);
-        }
-        sign(state, config, &about, &mut head.headers);
-        let deadline = record.started + route.timeout;
-        call(state, config, route, head, body, received, deadline).await
     };
+    let content = match content {
+        Ok(content) => content,
+        Err(mut response) => {
+            say(state, &about, trace, &event, &response);
+            response.body_mut().record = Some(record);
+            return response;
+        }
+    };
+    event_of.add(&mut head.headers, &event, "http.request");
+    if let Some(caller) = &caller {
+        if let Ok(value) = HeaderValue::from_str(caller.as_str()) {
+            head.headers.insert("ce-caller", value);
+        }
+    }
+    if let Some((authorizer, said)) = said {
+        tell(&mut head.headers, route, authorizer, said);
+    }
+    sign(state, config, &about, &mut head.headers);
+    let deadline = record.started + route.timeout;
+    let mut response = call(state, config, route, head, content, received, deadline).await;
     if response.headers().contains_key(REFUSED) {
         say(state, &about, trace, &event, &response);
     }
     response.body_mut().record = Some(record);
     response
+}
+
+/// The body of a request on its way to roundhouse.
+enum Content {
+    /// As it comes.
+    Streamed(Incoming),
+    /// Checked, and as the client sent it.
+    Held(Bytes),
+}
+
+fn misfitting((status, word, text): Misfit) -> Response<Reply> {
+    let mut response = refuse(status, word, &text);
+    response.extensions_mut().insert(Reason(text));
+    response
+}
+
+/// The whole body, once there is room for it.
+async fn read(
+    config: &Config,
+    body: Incoming,
+    room: &mut Room,
+    received: Arc<Mutex<Received>>,
+) -> Result<Bytes, Box<Response<Reply>>> {
+    let shared = Arc::new(Mutex::new(body));
+    let mut upload = Upload::new(config, shared, received.clone());
+    let until = Instant::now() + BODY_TIMEOUT;
+    let mut all = Vec::new();
+    while let Some(frame) = upload.frame().await {
+        let Ok(frame) = frame else {
+            let problem = lock(&received).problem.unwrap_or(BodyProblem::Broken);
+            return Err(Box::new(body_refused(problem)));
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if tokio::time::timeout_at(until, room.take(data.len()))
+            .await
+            .is_err()
+        {
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            let response = refuse(status, "unavailable", "try again later");
+            return Err(Box::new(closing(response)));
+        }
+        all.extend_from_slice(&data);
+    }
+    Ok(all.into())
+}
+
+fn fits(operation: Option<&Arc<Operation>>, checker: &Checker, body: &[u8]) -> Result<(), Misfit> {
+    let bad = |text: String| (StatusCode::BAD_REQUEST, "invalid", text);
+    // A body in parts may turn out to have none.
+    if body.is_empty() {
+        let missing = operation.and_then(|operation| operation.missing());
+        return missing.map_or(Ok(()), Err);
+    }
+    let value = checker::parse(body).map_err(|what| bad(format!("body: {what}")))?;
+    let checked = checker.check(&value);
+    checked.map_err(|wrong| bad(format!("body{}", wrong.line())))
+}
+
+fn body_refused(problem: BodyProblem) -> Response<Reply> {
+    let (status, word, text) = match problem {
+        BodyProblem::TooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too-large",
+            "the body is too large",
+        ),
+        BodyProblem::TooSlow => (
+            StatusCode::REQUEST_TIMEOUT,
+            "slow",
+            "the body took too long",
+        ),
+        BodyProblem::Broken => (
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "the body could not be read",
+        ),
+    };
+    closing(refuse(status, word, text))
 }
 
 /// The answer to a client that may not call this route now, or not at all.
@@ -663,7 +782,7 @@ async fn call(
     config: &Config,
     route: &Route,
     head: http::request::Parts,
-    body: Incoming,
+    content: Content,
     received: Arc<Mutex<Received>>,
     deadline: Instant,
 ) -> Response<Reply> {
@@ -671,38 +790,22 @@ async fn call(
     let Some(uri) = target(&config.roundhouse.url, route, &route.to, &head.uri) else {
         return failed();
     };
-    let length = body.size_hint();
-    let shared = Arc::new(Mutex::new(body));
-    let upload = || Upload {
-        body: shared.clone(),
-        length,
-        left: config.server.max_request_size as u64,
-        received: received.clone(),
-        pause: Box::pin(sleep(BODY_PAUSE)),
-        whole: Box::pin(sleep(BODY_TIMEOUT)),
+    let result = match content {
+        Content::Streamed(body) => {
+            let shared = Arc::new(Mutex::new(body));
+            let upload = || Upload::new(config, shared.clone(), received.clone());
+            let send = send(state, &head.method, &uri, &head.headers, upload);
+            tokio::time::timeout_at(deadline, send).await
+        }
+        Content::Held(bytes) => {
+            let again = || Full::new(bytes.clone()).map_err(|never| match never {});
+            let send = send(state, &head.method, &uri, &head.headers, again);
+            tokio::time::timeout_at(deadline, send).await
+        }
     };
-    let send = send(state, &head.method, &uri, &head.headers, upload);
-    let result = tokio::time::timeout_at(deadline, send).await;
     let problem = lock(&received).problem;
     if let Some(problem) = problem {
-        let (status, word, text) = match problem {
-            BodyProblem::TooLarge => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too-large",
-                "the body is too large",
-            ),
-            BodyProblem::TooSlow => (
-                StatusCode::REQUEST_TIMEOUT,
-                "slow",
-                "the body took too long",
-            ),
-            BodyProblem::Broken => (
-                StatusCode::BAD_REQUEST,
-                "invalid",
-                "the body could not be read",
-            ),
-        };
-        return closing(refuse(status, word, text));
+        return body_refused(problem);
     }
     let response = match result {
         Err(_) => {
@@ -1003,6 +1106,18 @@ struct Upload {
 }
 
 impl Upload {
+    fn new(config: &Config, body: Arc<Mutex<Incoming>>, received: Arc<Mutex<Received>>) -> Self {
+        let length = lock(&body).size_hint();
+        Self {
+            body,
+            length,
+            left: config.server.max_request_size as u64,
+            received,
+            pause: Box::pin(sleep(BODY_PAUSE)),
+            whole: Box::pin(sleep(BODY_TIMEOUT)),
+        }
+    }
+
     fn give_up(&self, problem: BodyProblem) -> Poll<Option<Result<Frame<Bytes>, Problem>>> {
         lock(&self.received).problem = Some(problem);
         Poll::Ready(Some(Err("the body of the request failed".into())))

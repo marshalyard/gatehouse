@@ -5,7 +5,7 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 The API gateway: it gives a function a public address. Its
 [design](https://marshalyard.github.io/docs/design/gatehouse.html) says where it is going.
 
-**So far (steps 1 to 4 and 7a, without TLS):** routes from a config file or an OpenAPI document, open to anyone, to whom stationmaster's policies
+**So far (steps 1 to 5 and 7a, without TLS):** routes from a config file or an OpenAPI document, open to anyone, to whom stationmaster's policies
 let, or to whom a function of the tenant lets. A
 function gets each request as an event, as it does from pointsman.
 
@@ -44,6 +44,7 @@ tenants:
         host: shop.example
         path: /catalog                       # in front of the document's paths; none if left out
         spec: /etc/gatehouse/catalog.yaml    # read again on SIGHUP
+        publish: /openapi.json               # /catalog/openapi.json; left out, it is not given to anyone
 ```
 
 ```yaml
@@ -61,12 +62,19 @@ paths:
 - **Each operation is a route** named `<api>.<operationId>`, such as `catalog.getItem`. `x-marshalyard` takes
   `function`, `access`, `timeout`, `rate`, `concurrency` and `cors`; at the top of the document all but `access`, for
   every operation.
-- **Checked:** parameters in the path, query and headers, that a required body is there, and its type. A body with a
-  `schema` cannot be checked yet, so such a document is refused.
-- **In a parameter's schema:** `type` (a single value or a list), `enum`, `const`, `minLength`, `maxLength`,
-  `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `items`, `minItems`,
-  `maxItems`, `uniqueItems` and `$ref` to `components`. Other keywords are refused, as are cookie parameters and
-  styles other than the default ones. `format` checks nothing.
+- **Checked:** parameters in the path, query and headers, that a required body is there, its type, and a JSON body
+  against its `schema`. Answers are not checked.
+- **In a schema:** `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `minProperties`,
+  `maxProperties`, `items`, `prefixItems`, `minItems`, `maxItems`, `uniqueItems`, `minLength`, `maxLength`,
+  `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `allOf`, `anyOf`, `oneOf`,
+  `not` and `$ref` into the document. Other keywords are refused. `format` checks nothing.
+- **In a parameter** the type is a single value or a list of them, and cookie parameters and styles other than the
+  default ones are refused.
+- **A body with a schema** (`application/json` or `…+json`, the only types that may have one) is read whole, checked,
+  and passed on as the client sent it. It may not be compressed, no name may be twice in an object, and it may be
+  nested 64 deep. Checking has a largest amount of work.
+- **One tenant does not use up what others have:** each has 16 MiB of the 64 MiB for bodies being checked, and a
+  document whose schemas would take too much memory is refused.
 - **An API owns what is below its `path`:** what the document does not have is `404` or `405`, and a `/*` route above
   it does not take it.
 - `gatehouse check` lists the operations, and what in a document only describes.
@@ -115,13 +123,13 @@ function's, has `Gatehouse-Refused` too:
 
 | Status | `Gatehouse-Refused` | |
 |---|---|---|
-| 400 | `invalid` | not what the API's document says (the text names the parameter, never its value), no single `Host`, or a path that could be read in two ways: `.`, `..`, `//`, `\`, or an encoded slash, letter or digit |
+| 400 | `invalid` | not what the API's document says (the text names the parameter or the place in the body, never a value), no single `Host`, or a path that could be read in two ways: `.`, `..`, `//`, `\`, or an encoded slash, letter or digit |
 | 401, 403 | `not-allowed` | no valid token, no policy allows it, the authorizer says no, or not an address in `allow_from` |
 | 404 | `no-route` | no such host or path |
 | 405 | `method` | the path's routes take other methods |
 | 408 | `slow` | the body took too long |
 | 413 | `too-large` | the body is too large |
-| 415 | `media-type` | the API's operation does not take a body of this type |
+| 415 | `media-type` | the API's operation does not take a body of this type, or a compressed one |
 | 502 | `failed` | roundhouse refused the call, or the function's answer could not be passed on |
 | 429 | `rate` | too many requests; `Retry-After` says when |
 | 503 | `busy`, `unavailable` | too many requests at once; roundhouse cannot be reached; or no permissions were received yet; or the authorizer failed |

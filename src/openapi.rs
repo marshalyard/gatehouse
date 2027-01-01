@@ -6,17 +6,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use http::header::CONTENT_TYPE;
+use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use http::request::Parts;
-use http::{HeaderMap, HeaderName, Method, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::{Map, Value};
 
+use crate::checker::Checker;
 use crate::schema::Schema;
 use crate::{forward, route};
 
 /// The largest document.
 const LARGEST: usize = 512 << 10;
 const MOST_OPERATIONS: usize = 500;
+/// Of all schemas of a document together, as gatehouse holds the documents of all tenants.
+const MOST_SCHEMAS: usize = 100_000;
 
 const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
@@ -70,8 +73,8 @@ struct Parameter {
 #[derive(Debug)]
 struct RequestBody {
     required: bool,
-    /// In lowercase, such as `application/json` or `image/*`.
-    types: Vec<String>,
+    /// In lowercase, such as `application/json` or `image/*`, each with what its JSON has to be.
+    types: Vec<(String, Option<Arc<Checker>>)>,
 }
 
 /// An operation as the document has it, from which a route is made.
@@ -96,6 +99,11 @@ pub struct Document {
     pub described: BTreeSet<String>,
     /// What is wrong, each with its place.
     pub problems: Vec<String>,
+    /// The document without `x-marshalyard`, as JSON, for publishing.
+    pub public: String,
+    /// The whole document, which `$ref` points into.
+    root: Value,
+    weight: usize,
 }
 
 impl Document {
@@ -108,7 +116,14 @@ impl Document {
         // OpenAPI means YAML 1.2: `n`, `no` and `on` are texts. Snippets would quote the file.
         let options = serde_saphyr::options! { with_snippet: false, strict_booleans: true };
         match serde_saphyr::from_str_with_options::<Value>(text, options) {
-            Ok(document) => all.document(&document, prefix),
+            Ok(document) => {
+                all.public = public(&document);
+                all.root = document.clone();
+                all.document(&document, prefix);
+                if all.weight > MOST_SCHEMAS {
+                    all.problem("document", "its schemas are too large");
+                }
+            }
             Err(problem) => all.problems.push(problem.to_string()),
         }
         all
@@ -179,6 +194,10 @@ impl Document {
         let secured = root.get("security");
         let mut ids = BTreeSet::new();
         for (path, item) in paths {
+            // Before one document can use up the memory of all.
+            if self.weight > MOST_SCHEMAS {
+                return;
+            }
             if path.starts_with("x-") {
                 self.described.insert(path.clone());
                 continue;
@@ -436,10 +455,11 @@ impl Document {
             self.problem(at, "a parameter in the path has to be `required: true`");
         }
         let schema = map.get("schema").and_then(|schema| {
-            let read = Schema::read(schema, components);
+            let read = Schema::read(&self.root, schema);
             read.map_err(|problem| self.problem(&format!("{at}.schema"), problem))
                 .ok()
         });
+        self.weight += schema.as_ref().map_or(0, Schema::weight);
         Some(Parameter {
             name,
             place,
@@ -460,11 +480,20 @@ impl Document {
         let mut types = Vec::new();
         for (kind, media) in content {
             let at = format!("{at}.content.{kind}");
-            if media.get("schema").is_some() {
-                self.problem(&at, "a body with a `schema` cannot be checked yet");
-            }
             self.map(&at, media, &["schema"], &["example", "examples"]);
-            types.push(kind.to_ascii_lowercase());
+            let kind = kind.to_ascii_lowercase();
+            let checker = media.get("schema").and_then(|schema| {
+                if kind != "application/json" && !kind.ends_with("+json") {
+                    self.problem(&at, "a `schema` is checked for only JSON");
+                    return None;
+                }
+                let checker = Checker::new(&self.root, schema);
+                checker
+                    .map_err(|problem| self.problem(&format!("{at}.schema"), problem))
+                    .ok()
+            });
+            self.weight += checker.as_ref().map_or(0, Checker::weight);
+            types.push((kind, checker.map(Arc::new)));
         }
         let required = map.get("required").and_then(Value::as_bool);
         Some(RequestBody {
@@ -472,6 +501,23 @@ impl Document {
             types,
         })
     }
+}
+
+/// As the document is, but for what only gatehouse is to know.
+fn public(document: &Value) -> String {
+    let mut document = document.clone();
+    if let Some(root) = document.as_object_mut() {
+        root.remove("x-marshalyard");
+    }
+    let paths = document.get_mut("paths").and_then(Value::as_object_mut);
+    for item in paths.into_iter().flat_map(|paths| paths.values_mut()) {
+        for method in METHODS {
+            if let Some(operation) = item.get_mut(method).and_then(Value::as_object_mut) {
+                operation.remove("x-marshalyard");
+            }
+        }
+    }
+    document.to_string()
 }
 
 /// Why a request does not fit: the status, the word for `Gatehouse-Refused`, and one line of text,
@@ -498,8 +544,14 @@ fn decode(text: &str, plus_is_space: bool) -> Option<String> {
 }
 
 impl Operation {
-    /// Whether the request is what the document says. `template` is the path of its route.
-    pub fn check(&self, template: &str, head: &Parts, has_body: bool) -> Result<(), Misfit> {
+    /// Whether the request is what the document says. `template` is the path of its route. Returns
+    /// what the body has to be, which is checked once it is there.
+    pub fn check(
+        &self,
+        template: &str,
+        head: &Parts,
+        has_body: bool,
+    ) -> Result<Option<Arc<Checker>>, Misfit> {
         let bad = |text: String| (StatusCode::BAD_REQUEST, "invalid", text);
         // As the function will get them.
         let mut headers = head.headers.clone();
@@ -536,19 +588,23 @@ impl Operation {
         self.check_body(&headers, has_body)
     }
 
-    fn check_body(&self, headers: &HeaderMap, has_body: bool) -> Result<(), Misfit> {
+    /// The answer for a request without the body that it needs.
+    pub fn missing(&self) -> Option<Misfit> {
+        let needed = self.body.as_ref().is_some_and(|body| body.required);
+        let text = || "body: is missing".to_string();
+        needed.then(|| (StatusCode::BAD_REQUEST, "invalid", text()))
+    }
+
+    fn check_body(
+        &self,
+        headers: &HeaderMap,
+        has_body: bool,
+    ) -> Result<Option<Arc<Checker>>, Misfit> {
         let Some(body) = &self.body else {
-            return Ok(());
+            return Ok(None);
         };
         if !has_body {
-            return match body.required {
-                true => Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid",
-                    "body: is missing".into(),
-                )),
-                false => Ok(()),
-            };
+            return self.missing().map_or(Ok(None), Err);
         }
         let mut all = headers.get_all(CONTENT_TYPE).iter();
         let one = match (all.next(), all.next()) {
@@ -558,15 +614,25 @@ impl Operation {
         let kind = one.and_then(|text| text.split(';').next());
         let kind = kind.unwrap_or_default().trim().to_ascii_lowercase();
         let main = kind.split_once('/').map(|(main, _)| format!("{main}/*"));
-        let listed = |one: &String| {
-            *one == kind || Some(one) == main.as_ref() || (one == "*/*" && main.is_some())
+        let refused = |text: &str| {
+            let status = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+            Err((status, "media-type", text.to_string()))
         };
-        if main.is_some() && body.types.iter().any(listed) {
-            return Ok(());
+        let listed = |name: &str| body.types.iter().find(|(one, _)| one == name);
+        // The most precise one counts.
+        let found = main.and_then(|main| {
+            let exact = listed(&kind).or_else(|| listed(&main));
+            exact.or_else(|| listed("*/*"))
+        });
+        let Some((_, checker)) = found else {
+            return refused("body: this type is not taken");
+        };
+        // What is packed cannot be checked, and a function might unpack it.
+        let plain = |value: &HeaderValue| value.as_bytes().eq_ignore_ascii_case(b"identity");
+        if checker.is_some() && !headers.get_all(CONTENT_ENCODING).iter().all(plain) {
+            return refused("body: `Content-Encoding` is not taken here");
         }
-        let status = StatusCode::UNSUPPORTED_MEDIA_TYPE;
-        let text = "body: this type is not taken".into();
-        Err((status, "media-type", text))
+        Ok(checker.clone())
     }
 }
 
