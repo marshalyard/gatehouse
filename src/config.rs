@@ -64,6 +64,8 @@ pub struct Roundhouse {
 pub struct Route {
     pub tenant: String,
     pub name: String,
+    /// Where the tenant wrote it, such as `routes.all`, or `apis.catalog` for each of an API's.
+    pub item: String,
     /// In lowercase.
     pub host: String,
     /// Without the `/*` that `below` stands for: empty for `/*`.
@@ -83,8 +85,17 @@ pub struct Route {
     pub concurrency: u32,
     /// For an operation of an API, what is checked of its requests. Its path may have parameters.
     pub operation: Option<Arc<Operation>>,
-    /// An API's document, which gatehouse answers with itself. `to` is empty then.
-    pub document: Option<Bytes>,
+    /// If there is one, no function is called, and `to` is empty.
+    pub own: Option<Own>,
+}
+
+/// What gatehouse answers itself.
+#[derive(Debug, Clone)]
+pub enum Own {
+    /// An API's document.
+    Document(Bytes),
+    /// What is written for this path is wrong, so there is nothing that could be served.
+    Unavailable,
 }
 
 /// How fast a route may be asked.
@@ -158,7 +169,7 @@ impl Access {
 }
 
 /// A function that decides who may call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Authorizer {
     pub function: String,
     /// In lowercase: the headers that say who calls.
@@ -365,8 +376,30 @@ impl<'de> Deserialize<'de> for AccessFile {
     }
 }
 
-/// Reads a config. `env` looks up environment variables.
+/// Reads a config without any mistake. `env` looks up environment variables.
 pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Errors> {
+    let loaded = load_over(text, env, None)?;
+    match loaded.problems.is_empty() {
+        true => Ok(loaded.config),
+        false => Err(Errors(loaded.problems)),
+    }
+}
+
+/// What can be served of a config.
+#[derive(Debug)]
+pub struct Loaded {
+    pub config: Config,
+    /// What is wrong in routes and APIs, each with its place.
+    pub problems: Vec<String>,
+}
+
+/// Reads a config to serve it after `previous`. A mistake in a route or an API leaves that one as it
+/// was, or unavailable if it was not there, and does not reach the others. Any other is an error.
+pub fn load_over(
+    text: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    previous: Option<&Config>,
+) -> Result<Loaded, Errors> {
     let file: File = parse(text)?;
     let mut check = Check::new(env);
 
@@ -468,6 +501,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     }
     let mut routes: Vec<Route> = Vec::new();
     let mut notes = Vec::new();
+    let mut problems = Vec::new();
     for (tenant, file) in file.tenants {
         check.short_name(&format!("tenants.{tenant}"), &tenant);
         let shared = Shared {
@@ -479,26 +513,49 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             concurrency,
             rate: default_rate,
         };
+        let mut items = Vec::new();
         for (name, raw) in file.routes {
+            let mut check = Check::new(env);
             let at = format!("tenants.{tenant}.routes.{name}");
             check.short_name(&at, &name);
             let (path, below) = match raw.path.strip_suffix("/*") {
                 Some(path) => (path.to_string(), true),
                 None => (raw.path.clone(), false),
             };
-            if !raw.path.starts_with('/') || !route::is_plain(&path) {
+            let plain = raw.path.starts_with('/') && route::is_plain(&path);
+            if !plain {
                 let problem = "must be a path such as /orders, or end in /*";
                 check.fail(&format!("{at}.path"), problem);
             }
+            let item = format!("routes.{name}");
+            let place = plain.then(|| shared.place(&item, &raw.host, &path, below));
             let mut route = shared.route(&mut check, &at, name, raw);
             (route.path, route.below) = (path, below);
-            add(&mut check, &mut routes, &at, route);
+            route.item.clone_from(&item);
+            items.push(Item::new(item, at, place.flatten(), check, vec![route]));
         }
         for (name, api) in file.apis {
+            let mut check = Check::new(env);
             let at = format!("tenants.{tenant}.apis.{name}");
             check.short_name(&at, &name);
-            shared.api(&mut check, &at, &name, &api, &mut routes, &mut notes);
+            let item = format!("apis.{name}");
+            let mut own = Vec::new();
+            shared.api(&mut check, &at, &name, &api, &mut own, &mut notes);
+            for route in &mut own {
+                route.item.clone_from(&item);
+            }
+            // Without a path, an API has only what its document lists, which is not known.
+            let prefix = api.path.as_deref().filter(|path| is_prefix(path));
+            let prefix = prefix.filter(|path| !path.is_empty());
+            let place = prefix.and_then(|path| shared.place(&item, &api.host, path, true));
+            items.push(Item::new(item, at, place, check, own));
         }
+        let before = previous.iter().flat_map(|previous| &previous.routes);
+        let before = before.filter(|route| route.tenant == tenant);
+        // The name may be another tenant's by now.
+        let before = before.filter(|route| names.get(&route.host) == Some(&tenant));
+        let before: Vec<Route> = before.cloned().collect();
+        routes.extend(together(items, before, &mut problems));
     }
     let tracing = check.tracing(file.tracing);
 
@@ -513,11 +570,100 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         stationmaster,
         logbook,
     });
-    match config {
-        Some(config) => check.finish(config),
-        // The mistake in the URL is among them.
-        None => Err(check.finish(()).err().unwrap_or(Errors(Vec::new()))),
+    // One who repairs it wants to know of all.
+    let wrong = |mut errors: Errors| {
+        errors.0.append(&mut problems);
+        errors
+    };
+    // A mistake in the URL is among those that were found.
+    let config = check.finish(config).map_err(wrong)?;
+    let config = config.ok_or_else(|| Errors(vec!["roundhouse.url: is missing".into()]))?;
+    Ok(Loaded { config, problems })
+}
+
+/// What a tenant wrote under one name: a route, or an API with all of its routes.
+struct Item {
+    /// As in `Route`.
+    name: String,
+    at: String,
+    /// What is served in its place if it is wrong and was not there before.
+    place: Option<Route>,
+    routes: Vec<Route>,
+    problems: Vec<String>,
+}
+
+impl Item {
+    fn new(
+        name: String,
+        at: String,
+        place: Option<Route>,
+        check: Check,
+        routes: Vec<Route>,
+    ) -> Self {
+        let problems = check.finish(()).err().map_or(Vec::new(), |errors| errors.0);
+        Self {
+            name,
+            at,
+            place,
+            routes,
+            problems,
+        }
     }
+}
+
+/// All routes of a tenant. `before` is what was served for it until now.
+fn together(items: Vec<Item>, before: Vec<Route>, problems: &mut Vec<String>) -> Vec<Route> {
+    let mut routes: Vec<Route> = Vec::new();
+    let mut wrong = Vec::new();
+    let mut disagree = false;
+    for mut item in items {
+        if item.problems.is_empty() {
+            // Otherwise the order in the file would decide, which nobody sees.
+            let other = item
+                .routes
+                .iter()
+                .find_map(|route| clashing(&routes, route));
+            let Some(other) = other else {
+                routes.append(&mut item.routes);
+                continue;
+            };
+            let problem = format!("{}: fits the same requests as `{}`", item.at, other.name);
+            item.problems.push(problem);
+            disagree = true;
+        }
+        problems.append(&mut item.problems);
+        wrong.push(item);
+    }
+    for item in wrong {
+        let same = |route: &&Route| route.item == item.name;
+        let old: Vec<Route> = before.iter().filter(same).cloned().collect();
+        let old = match old.is_empty() {
+            true => item.place.into_iter().collect(),
+            false => {
+                disagree |= old.iter().any(|route| clashing(&routes, route).is_some());
+                old
+            }
+        };
+        let fitting = old.into_iter();
+        let fitting: Vec<Route> = fitting
+            .filter(|route| clashing(&routes, route).is_none())
+            .collect();
+        routes.extend(fitting);
+    }
+    // Which of two is meant is not for gatehouse to say, so nothing of the tenant changes.
+    match disagree && !before.is_empty() {
+        true => before,
+        false => routes,
+    }
+}
+
+fn clashing<'a>(routes: &'a [Route], one: &Route) -> Option<&'a Route> {
+    routes.iter().find(|other| route::clash(other, one))
+}
+
+/// Whether the paths of an API's document can come after it.
+fn is_prefix(path: &str) -> bool {
+    path.is_empty() || path.starts_with('/') && !path.ends_with('/') && route::is_plain(path)
 }
 
 fn access(check: &mut Check, at: &str, raw: Option<AccessFile>, connected: bool) -> Access {
@@ -602,17 +748,45 @@ struct Shared<'a> {
 }
 
 impl Shared<'_> {
+    fn owns(&self, host: &str) -> bool {
+        self.hosts
+            .get(host)
+            .is_some_and(|owner| owner == self.tenant)
+            || self
+                .domain
+                .is_some_and(|domain| host == format!("{}.{domain}", self.tenant))
+    }
+
+    /// What keeps the place of an item that cannot be served, so that its requests fall to no other.
+    fn place(&self, item: &str, host: &str, path: &str, below: bool) -> Option<Route> {
+        let host = host.to_ascii_lowercase();
+        self.owns(&host).then(|| Route {
+            tenant: self.tenant.to_string(),
+            name: item.rsplit('.').next().unwrap_or_default().to_string(),
+            item: item.to_string(),
+            host,
+            path: path.to_string(),
+            below,
+            methods: None,
+            to: String::new(),
+            access: Access::Public,
+            allow_from: Vec::new(),
+            rate: self.rate,
+            cors: None,
+            timeout: self.timeout,
+            concurrency: self.concurrency,
+            operation: None,
+            own: Some(Own::Unavailable),
+        })
+    }
+
     /// A route as written, but for its path, which the caller sets.
     fn route(&self, check: &mut Check, at: &str, name: String, raw: RouteFile) -> Route {
         let tenant = self.tenant;
         check.short_name(&format!("{at}.to"), &raw.to);
         let access = access(check, at, raw.access, self.connected);
         let host = raw.host.to_ascii_lowercase();
-        let own = self.hosts.get(&host).is_some_and(|owner| owner == tenant)
-            || self
-                .domain
-                .is_some_and(|domain| host == format!("{tenant}.{domain}"));
-        if !own {
+        if !self.owns(&host) {
             check.fail(&format!("{at}.host"), "is not a host of this tenant");
         }
         let methods = raw.methods.map(|methods| methods_of(check, at, methods));
@@ -637,6 +811,7 @@ impl Shared<'_> {
         Route {
             tenant: tenant.to_string(),
             name,
+            item: String::new(),
             host,
             path: String::new(),
             below: false,
@@ -649,7 +824,7 @@ impl Shared<'_> {
             timeout,
             concurrency,
             operation: None,
-            document: None,
+            own: None,
         }
     }
 
@@ -664,9 +839,7 @@ impl Shared<'_> {
         notes: &mut Vec<String>,
     ) {
         let prefix = raw.path.as_deref().unwrap_or_default();
-        let plain = prefix.is_empty()
-            || prefix.starts_with('/') && !prefix.ends_with('/') && route::is_plain(prefix);
-        if !plain {
+        if !is_prefix(prefix) {
             check.fail(&format!("{at}.path"), "must be a path such as /catalog");
         }
         let field = format!("{at}.spec");
@@ -729,14 +902,14 @@ impl Shared<'_> {
         let mut route = self.route(check, &field, format!("{api}~document"), fields);
         route.to.clear();
         route.path = format!("{prefix}{path}");
-        route.document = Some(document.public.into());
+        route.own = Some(Own::Document(document.public.into()));
         add(check, routes, &field, route);
     }
 }
 
 fn add(check: &mut Check, routes: &mut Vec<Route>, at: &str, route: Route) {
     // Otherwise the order in the file would decide, which nobody sees.
-    if let Some(other) = routes.iter().find(|other| route::clash(other, &route)) {
+    if let Some(other) = clashing(routes, &route) {
         let problem = format!("fits the same requests as `{}`", other.name);
         check.fail(at, &problem);
     }

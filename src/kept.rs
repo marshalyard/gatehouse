@@ -24,7 +24,7 @@ struct Entry {
     used: Instant,
 }
 
-/// Forgotten at a reload and a restart.
+/// Kept over reloads, as what decides is part of the key, and forgotten at a restart.
 #[derive(Default)]
 pub struct Kept {
     keys: (RandomState, RandomState),
@@ -57,11 +57,6 @@ impl Kept {
             used: now,
         };
         all.insert(key, entry);
-    }
-
-    pub fn clear(&self) {
-        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
-        all.clear();
     }
 }
 

@@ -37,10 +37,11 @@ use tokio::time::{sleep, sleep_until, Instant, Sleep};
 
 use crate::authorizer::{self, Verdict};
 use crate::checker::{self, Checker};
-use crate::config::{Access, Authorizer, Config, Network, Route};
+use crate::config::{Access, Authorizer, Config, Network, Own, Route};
 use crate::held::{Held, Room};
 use crate::kept::Kept;
 use crate::metrics::Metrics;
+pub use crate::metrics::Reload;
 use crate::openapi::{Misfit, Operation};
 use crate::rate::{self, Rates};
 use crate::{browser, forward, route};
@@ -89,7 +90,11 @@ impl State {
     /// Serves `config` from now on. A change of an address or of tracing needs a restart.
     pub fn reload(&self, config: Config) {
         self.config.replace(config);
-        self.kept.clear();
+    }
+
+    /// Counts a reload once it is over, which is how one who asked for it sees that.
+    pub fn reloaded(&self, how: Reload) {
+        self.metrics.reloaded(how);
     }
 }
 
@@ -478,10 +483,23 @@ async fn on_route(
     }
     // Also where none is asked for: nobody's token of ours may reach the function.
     identity::take(&mut head.headers, false);
-    if let Some(document) = &route.document {
-        let mut response = Response::new(Reply::own(Full::new(document.clone())));
-        let json = HeaderValue::from_static("application/json");
-        response.headers_mut().insert(CONTENT_TYPE, json);
+    if let Some(own) = &route.own {
+        let mut response = match own {
+            Own::Document(document) => {
+                let mut response = Response::new(Reply::own(Full::new(document.clone())));
+                let json = HeaderValue::from_static("application/json");
+                response.headers_mut().insert(CONTENT_TYPE, json);
+                response
+            }
+            Own::Unavailable => {
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                let mut response = refuse(status, "unavailable", "try again later");
+                let reason = Reason("what is written for this path is wrong".into());
+                response.extensions_mut().insert(reason);
+                say(state, &about, trace, &event, &response);
+                response
+            }
+        };
         response.body_mut().record = Some(record);
         return response;
     }
@@ -908,7 +926,8 @@ async fn decide(
     }
     let key = (!authorizer.keep.is_zero()).then(|| {
         let path = head.uri.path_and_query().map(PathAndQuery::as_str);
-        let of = (label, &authorizer.function, head.method.as_str(), path);
+        // With all that the authorizer is asked by, so that a change of it asks again.
+        let of = (label, &route.host, authorizer, head.method.as_str(), path);
         state.kept.key(&(of, &identity))
     });
     if let Some(verdict) = key.and_then(|key| state.kept.get(key)) {

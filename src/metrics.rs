@@ -25,8 +25,24 @@ struct Route {
     bytes_out: u64,
 }
 
+/// What came of a reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    Whole,
+    /// Without the routes and APIs that are wrong.
+    Partly,
+    Refused,
+}
+
+const RELOADS: [(Reload, &str); 3] = [
+    (Reload::Whole, "whole"),
+    (Reload::Partly, "partly"),
+    (Reload::Refused, "refused"),
+];
+
 #[derive(Default)]
 struct All {
+    reloads: [u64; RELOADS.len()],
     routes: BTreeMap<String, Route>,
     /// Requests that no route took, by status alone: anyone can make up hosts and paths.
     unrouted: BTreeMap<u16, u64>,
@@ -38,6 +54,13 @@ pub struct Metrics(Mutex<All>);
 impl Metrics {
     fn all(&self) -> MutexGuard<'_, All> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn reloaded(&self, how: Reload) {
+        let mut all = self.all();
+        for (count, (one, _)) in all.reloads.iter_mut().zip(RELOADS) {
+            *count += u64::from(one == how);
+        }
     }
 
     pub fn unrouted(&self, status: u16) {
@@ -177,6 +200,15 @@ impl Metrics {
         for (status, count) in &all.unrouted {
             let labels = format!("status=\"{status}\"");
             text.sample("gatehouse_unrouted_total", &labels, count);
+        }
+        text.head(
+            "gatehouse_reloads_total",
+            "counter",
+            "Times that the config was read again, by what came of it.",
+        );
+        for (count, (_, name)) in all.reloads.iter().zip(RELOADS) {
+            let labels = format!("result=\"{name}\"");
+            text.sample("gatehouse_reloads_total", &labels, *count);
         }
         if let Some(guard) = guard {
             guard.metrics("gatehouse", &mut text);

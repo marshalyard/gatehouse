@@ -2,8 +2,8 @@
 
 use std::process::ExitCode;
 
-use gatehouse::config::{self, Config};
-use gatehouse::server::Server;
+use gatehouse::config::{self, Config, Loaded, Own};
+use gatehouse::server::{Reload, Server};
 use telegraph::log::Shipper;
 use telegraph::{info, process, warn};
 use tokio::sync::oneshot;
@@ -47,6 +47,22 @@ fn load(path: &str) -> Result<Config, String> {
         .map_err(|problems| format!("{path}:\n{problems}"))
 }
 
+/// What can be served of the file. What is wrong in one route or API is said, and leaves it as it was.
+fn load_over(path: &str, previous: Option<&Config>) -> Result<(Config, Reload), String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    let Loaded { config, problems } =
+        config::load_over(&text, &|name| std::env::var(name).ok(), previous)
+            .map_err(|problems| format!("{path}:\n{problems}"))?;
+    for problem in &problems {
+        warn!("{problem}");
+    }
+    if problems.is_empty() {
+        return Ok((config, Reload::Whole));
+    }
+    warn!("the routes and APIs named above are as they were, or unavailable if they are new");
+    Ok((config, Reload::Partly))
+}
+
 /// What is open to whom, which `check` shows before it is served.
 fn table(config: &Config) -> String {
     let mut table = String::new();
@@ -56,8 +72,9 @@ fn table(config: &Config) -> String {
             let names: Vec<&str> = methods.iter().map(|method| method.as_str()).collect();
             names.join(",")
         });
-        let to = match &route.document {
-            Some(_) => "its API's document".to_string(),
+        let to = match &route.own {
+            Some(Own::Document(_)) => "its API's document".to_string(),
+            Some(Own::Unavailable) => "nothing".to_string(),
             None => format!("{}/{}", route.tenant, route.to),
         };
         table.push_str(&format!(
@@ -78,16 +95,17 @@ fn table(config: &Config) -> String {
 }
 
 fn run(path: &str) -> Result<(), String> {
-    let config = load(path)?;
+    let (config, _) = load_over(path, None)?;
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     let result = runtime.block_on(serve(path, config));
     runtime.shutdown_background();
     result
 }
 
-async fn serve(path: &str, config: Config) -> Result<(), String> {
+async fn serve(path: &str, mut config: Config) -> Result<(), String> {
     let failed = |error: std::io::Error| format!("cannot start: {error}");
     let server = Server::start(&config).await.map_err(failed)?;
+    let started_with = config.stationmaster.clone();
     let own = server.identity();
     let shipper = match &config.logbook {
         Some(logbook) => {
@@ -113,15 +131,20 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     }));
     loop {
         tokio::select! {
-            () = hang_up.asked() => match load(path) {
-                Ok(new) => {
-                    if new.stationmaster != config.stationmaster {
+            () = hang_up.asked() => match load_over(path, Some(&config)) {
+                Ok((new, how)) => {
+                    if new.stationmaster != started_with {
                         warn!("a change of stationmaster needs a restart");
                     }
-                    state.reload(new);
+                    config = new;
+                    state.reload(config.clone());
+                    state.reloaded(how);
                     info!("reloaded {path}");
                 }
-                Err(problem) => warn!("kept the old config: {problem}"),
+                Err(problem) => {
+                    warn!("kept the old config: {problem}");
+                    state.reloaded(Reload::Refused);
+                }
             },
             () = end.asked() => break,
         }

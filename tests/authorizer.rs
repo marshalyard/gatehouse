@@ -194,7 +194,7 @@ async fn a_no_is_kept_too_and_a_failure_is_not() {
 }
 
 #[tokio::test]
-async fn a_kept_answer_ends_with_its_time_or_a_reload() {
+async fn a_kept_answer_ends_with_its_time_or_a_change_of_its_authorizer() {
     let (url, calls) = start_roundhouse().await;
     let short = routes(", identity: [authorization], keep: 1s", "");
     let gate = run(config(&url, "", &short), calls).await;
@@ -205,6 +205,10 @@ async fn a_kept_answer_ends_with_its_time_or_a_reload() {
 
     gate.state.reload(config(&url, "", &routes(KEPT, "")));
     with(&gate, "yes").await;
+    with(&gate, "yes").await;
+    assert_eq!(asked(&gate).0, 3);
+    // A reload is often for another tenant.
+    gate.state.reload(config(&url, "", &routes(KEPT, "")));
     with(&gate, "yes").await;
     assert_eq!(asked(&gate).0, 3);
 }

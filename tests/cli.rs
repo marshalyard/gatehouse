@@ -36,7 +36,7 @@ fn check_shows_what_is_open_to_whom() {
 }
 
 #[tokio::test]
-async fn a_new_config_is_taken_whole_or_not_at_all() {
+async fn a_new_config_is_taken_while_it_runs() {
     let (url, calls) = start_roundhouse().await;
     let folder = std::env::temp_dir().join(format!("gatehouse-reload-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
@@ -62,6 +62,7 @@ async fn a_new_config_is_taken_whole_or_not_at_all() {
         .and_then(|rest| rest.split(';').next())
         .unwrap_or_else(|| panic!("{first}"))
         .to_string();
+    let manage = first.rsplit(' ').next().unwrap().to_string();
     // Read, so that the program never waits to write.
     std::thread::spawn(move || lines.for_each(drop));
     let hang_up = || {
@@ -106,6 +107,16 @@ async fn a_new_config_is_taken_whole_or_not_at_all() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(status("/orders").await, 503);
     assert_eq!(calls.all().len(), 3);
+
+    // What trainset waits for, as a signal has no answer.
+    let metrics = send(&manage, "GET", "/metrics", "x", "", "").await.body;
+    for line in [
+        "gatehouse_reloads_total{result=\"whole\"} 2",
+        "gatehouse_reloads_total{result=\"partly\"} 1",
+        "gatehouse_reloads_total{result=\"refused\"} 0",
+    ] {
+        assert!(metrics.contains(line), "{line}: {metrics}");
+    }
 
     let pid = child.id().to_string();
     Command::new("kill").args(["-TERM", &pid]).status().unwrap();

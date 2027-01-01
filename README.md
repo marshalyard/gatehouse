@@ -112,7 +112,8 @@ With `2xx` the request goes on, `401` and `403` refuse it, and anything else giv
 `ce-context`, with `ce-userissuer` saying which authorizer said so.
 
 A kept answer is used for the same route, method, path, query and `identity` headers, so set `keep` only if nothing
-else decides: a session that was ended works until the time is over. A reload forgets all answers. Asking has its own
+else decides: a session that was ended works until the time is over. Only a change of the authorizer's settings or a
+restart forgets answers earlier, and not a reload for something else. Asking has its own
 rate and number at once, as large as the route's `rate.all` and `concurrency`, and is counted in
 `gatehouse_authorizer_calls_total`.
 
@@ -138,6 +139,17 @@ function's, has `Gatehouse-Refused` too:
 ## Operation
 
 `server.manage` answers `/healthz`, `/readyz`, `/metrics` and `/hosts`. Publish only `server.listen`.
+
+`SIGHUP` reads the config and the documents again. Requests in progress are not cut off.
+
+- **A mistake in one route or API** leaves that one as it was, and everything else changes. If it was not there before,
+  also after a restart, its path answers `503`, and its requests fall to no other route.
+- **Two of a tenant that fit the same requests** leave all of that tenant as it was.
+- **A mistake elsewhere,** such as in `server` or `hosts`, a field that does not exist, or a file that is not YAML,
+  changes nothing at all, and gatehouse does not start with it.
+- `gatehouse_reloads_total` counts reloads by `result`: `whole`, `partly` or `refused`. The log says what was wrong,
+  and `gatehouse check` refuses any mistake.
+- A change of the addresses, `stationmaster`, `storage`, `logbook` or `tracing` needs a restart.
 
 ## Development
 
