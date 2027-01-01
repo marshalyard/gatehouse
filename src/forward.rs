@@ -20,7 +20,7 @@ const HOP_BY_HOP: [&str; 8] = [
 ];
 
 /// What a client may not send, besides `ce-*` and `x-forwarded-*`.
-const NOT_FROM_CLIENTS: [&str; 10] = [
+const NOT_FROM_CLIENTS: [&str; 15] = [
     "marshalyard-token",
     "roundhouse-token",
     "forwarded",
@@ -33,6 +33,12 @@ const NOT_FROM_CLIENTS: [&str; 10] = [
     // Each side of gatehouse sets its own.
     "content-length",
     "expect",
+    // Some frameworks take the path or the method from these, past what the routes allowed.
+    "x-original-url",
+    "x-rewrite-url",
+    "x-http-method",
+    "x-http-method-override",
+    "x-method-override",
 ];
 
 /// Removes what is about the connection, and what it names.

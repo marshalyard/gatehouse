@@ -54,7 +54,7 @@ function's, has `Gatehouse-Refused` too:
 
 | Status | `Gatehouse-Refused` | |
 |---|---|---|
-| 400 | `invalid` | no single `Host`, or a path that could be read in two ways |
+| 400 | `invalid` | no single `Host`, or a path that could be read in two ways: `.`, `..`, `//`, `\`, or an encoded slash, letter or digit |
 | 401, 403 | `not-allowed` | no valid token, no policy allows it, or not an address in `allow_from` |
 | 404 | `no-route` | no such host or path |
 | 405 | `method` | the path's routes take other methods |

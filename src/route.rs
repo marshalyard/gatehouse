@@ -4,14 +4,26 @@ use http::Method;
 
 use crate::config::Route;
 
-/// Whether two programs could read this path differently, which is a way around a rule for one of its
-/// parts.
+/// Whether someone else could take the path for another one than the routes are matched against. The function
+/// gets the path as it is, and what stands between could undo a route's rules.
 pub fn is_ambiguous(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    let encoded = ["%2f", "%5c", "%2e", "%00"];
+    // An encoded slash, backslash or zero.
+    let encoded = ["%2f", "%5c", "%00"];
     path.contains('\\')
+        // Many frameworks take two slashes for one.
+        || path.contains("//")
         || encoded.iter().any(|code| lower.contains(code))
+        || lower.split('%').skip(1).any(encodes_what_needs_none)
         || path.split('/').any(|part| part == "." || part == "..")
+}
+
+/// A letter, a digit or one of `-._~` means the same encoded as not (RFC 3986), and is decoded by many. `%` is
+/// not one of them, so what is encoded twice stays what it is.
+fn encodes_what_needs_none(after_percent: &str) -> bool {
+    let code = after_percent.get(..2);
+    let code = code.and_then(|code| u8::from_str_radix(code, 16).ok());
+    code.is_some_and(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
 }
 
 /// Whether a route may be written with this path.

@@ -186,3 +186,50 @@ async fn a_certificate_is_only_asked_for_names_that_are_served() {
     // Not where clients are.
     assert_eq!(get(&gate, "/hosts?domain=shop.example").await.status, 404);
 }
+
+/// A function behind two routes reads `/%61dmin` and `//admin` as `/admin`, as most web frameworks do. Were gatehouse
+/// to read them otherwise, the public route would let anyone in where only the private one should.
+#[tokio::test]
+async fn a_path_cannot_slip_past_the_rules_of_another_route() {
+    let gate = start_with(PROXY, &route("rate: { per_client: 100/s }")).await;
+    let paths = [
+        "/%61dmin",
+        "/%41dmin",
+        "/adm%69n/users",
+        "/user%2D1",
+        "/a%5Fb",
+        "/%7Eroot",
+        "/v%31",
+        "//admin",
+        "/orders//1",
+        "/admin//",
+    ];
+    for path in paths {
+        let got = send(&gate.address, "GET", path, "shop.example", "", "").await;
+        let refused = got.header("gatehouse-refused");
+        assert_eq!((got.status, refused), (400, Some("invalid")), "{path}");
+    }
+    assert!(gate.calls.all().is_empty());
+    // What has to be encoded, and a slash at the end, are nobody else's names.
+    for path in ["/caf%C3%A9", "/a%20b", "/100%25", "/orders/", "/?q=//%61"] {
+        let got = send(&gate.address, "GET", path, "shop.example", "", "").await;
+        assert_ne!(got.status, 400, "{path}");
+    }
+}
+
+/// Some frameworks take the path or the method from these, and gatehouse's rules are about what it saw.
+#[tokio::test]
+async fn a_header_cannot_change_the_path_or_method_that_was_allowed() {
+    let gate = start().await;
+    let headers =
+        "x-original-url: /admin\r\nx-rewrite-url: /admin\r\nx-http-method-override: DELETE\r\n\
+                   x_http_method: DELETE\r\nx-method-override: DELETE\r\n";
+    let got = send(&gate.address, "GET", "/orders", "shop.example", headers, "").await;
+    assert_eq!(got.status, 200);
+    let seen = gate.calls.last();
+    let passed = format!("{:?}", seen.headers);
+    assert!(
+        !passed.contains("/admin") && !passed.contains("DELETE"),
+        "{passed}"
+    );
+}
