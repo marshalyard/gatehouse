@@ -472,6 +472,17 @@ async fn on_route(
     }
     // Also where none is asked for: nobody's token of ours may reach the function.
     identity::take(&mut head.headers, false);
+    // Only who may call learns what the document asks for.
+    if let Some(operation) = &route.operation {
+        let has_body = !body.is_end_stream();
+        if let Err((status, word, text)) = operation.check(&route.path, &head, has_body) {
+            let mut response = refuse(status, word, &text);
+            response.extensions_mut().insert(Reason(text));
+            say(state, &about, trace, &event, &response);
+            response.body_mut().record = Some(record);
+            return response;
+        }
+    }
     let Some(places) = state.running.enter(route, config.server.max_concurrency) else {
         state.metrics.busy(&label);
         let mut response = busy("too many requests are running");

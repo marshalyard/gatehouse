@@ -5,7 +5,7 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 The API gateway: it gives a function a public address. Its
 [design](https://marshalyard.github.io/docs/design/gatehouse.html) says where it is going.
 
-**So far (steps 1 to 3 and 7a, without TLS):** routes from a config file, open to anyone, to whom stationmaster's policies
+**So far (steps 1 to 4 and 7a, without TLS):** routes from a config file or an OpenAPI document, open to anyone, to whom stationmaster's policies
 let, or to whom a function of the tenant lets. A
 function gets each request as an event, as it does from pointsman.
 
@@ -21,6 +21,7 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
 
 - **`access` has to be written** for each route: `public` and `function` are open to anyone (`function` says that the
   function checks), and `stationmaster` needs `gatehouse:CallRoute` on `gatehouse:<tenant>:route/<name>`.
+- **Many routes at once** come from an OpenAPI document: see [below](#from-an-openapi-document).
 - **An authorizer** decides instead, with `access: { authorizer: { function: check-session } }`: see below.
 - **Rates:** by default a client may ask a route 20 times a second, and all together 200 times. A client is an IPv4
   address, or the first 64 bits of an IPv6 one. Behind a proxy that is not in `server.behind`, everyone is one client.
@@ -32,6 +33,43 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
   `server.behind`.
 - **A route** takes a host of its tenant, a path that is exact or ends in `/*`, and methods. The function gets the
   whole path.
+
+## From an OpenAPI document
+
+```yaml
+tenants:
+  shop:
+    apis:
+      catalog:
+        host: shop.example
+        path: /catalog                       # in front of the document's paths; none if left out
+        spec: /etc/gatehouse/catalog.yaml    # read again on SIGHUP
+```
+
+```yaml
+openapi: 3.1.0
+info: { title: Catalog, version: "1" }
+paths:
+  /items/{id}:
+    get:
+      operationId: getItem
+      x-marshalyard: { function: catalog-read, access: public }
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9]{8}$" } }
+```
+
+- **Each operation is a route** named `<api>.<operationId>`, such as `catalog.getItem`. `x-marshalyard` takes
+  `function`, `access`, `timeout`, `rate`, `concurrency` and `cors`; at the top of the document all but `access`, for
+  every operation.
+- **Checked:** parameters in the path, query and headers, that a required body is there, and its type. A body with a
+  `schema` cannot be checked yet, so such a document is refused.
+- **In a parameter's schema:** `type` (a single value or a list), `enum`, `const`, `minLength`, `maxLength`,
+  `pattern`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `items`, `minItems`,
+  `maxItems`, `uniqueItems` and `$ref` to `components`. Other keywords are refused, as are cookie parameters and
+  styles other than the default ones. `format` checks nothing.
+- **An API owns what is below its `path`:** what the document does not have is `404` or `405`, and a `/*` route above
+  it does not take it.
+- `gatehouse check` lists the operations, and what in a document only describes.
 
 ## With stationmaster
 
@@ -77,12 +115,13 @@ function's, has `Gatehouse-Refused` too:
 
 | Status | `Gatehouse-Refused` | |
 |---|---|---|
-| 400 | `invalid` | no single `Host`, or a path that could be read in two ways: `.`, `..`, `//`, `\`, or an encoded slash, letter or digit |
+| 400 | `invalid` | not what the API's document says (the text names the parameter, never its value), no single `Host`, or a path that could be read in two ways: `.`, `..`, `//`, `\`, or an encoded slash, letter or digit |
 | 401, 403 | `not-allowed` | no valid token, no policy allows it, the authorizer says no, or not an address in `allow_from` |
 | 404 | `no-route` | no such host or path |
 | 405 | `method` | the path's routes take other methods |
 | 408 | `slow` | the body took too long |
 | 413 | `too-large` | the body is too large |
+| 415 | `media-type` | the API's operation does not take a body of this type |
 | 502 | `failed` | roundhouse refused the call, or the function's answer could not be passed on |
 | 429 | `rate` | too many requests; `Retry-After` says when |
 | 503 | `busy`, `unavailable` | too many requests at once; roundhouse cannot be reached; or no permissions were received yet; or the authorizer failed |

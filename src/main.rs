@@ -69,6 +69,9 @@ fn table(config: &Config) -> String {
     if table.is_empty() {
         table.push_str("no routes\n");
     }
+    for note in &config.notes {
+        table.push_str(&format!("{note}\n"));
+    }
     table
 }
 

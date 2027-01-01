@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::{Method, Uri};
@@ -17,6 +18,7 @@ use telegraph::config::{
 };
 use telegraph::guard::Settings;
 
+use crate::openapi::{Document, Operation};
 use crate::{forward, route};
 
 #[derive(Debug, Clone)]
@@ -24,6 +26,8 @@ pub struct Config {
     pub server: Server,
     pub roundhouse: Roundhouse,
     pub routes: Vec<Route>,
+    /// What documents of APIs only describe, for `check`.
+    pub notes: Vec<String>,
     /// The names that are served, each with its tenant.
     pub hosts: BTreeMap<String, String>,
     /// Where its key is kept, and the copy of the policies.
@@ -76,6 +80,8 @@ pub struct Route {
     pub cors: Option<Cors>,
     pub timeout: Duration,
     pub concurrency: u32,
+    /// For an operation of an API, what is checked of its requests. Its path may have parameters.
+    pub operation: Option<Arc<Operation>>,
 }
 
 /// How fast a route may be asked.
@@ -280,6 +286,18 @@ struct HostFile {
 struct TenantFile {
     #[serde(default)]
     routes: BTreeMap<String, RouteFile>,
+    #[serde(default)]
+    apis: BTreeMap<String, ApiFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiFile {
+    host: String,
+    /// In front of the document's paths.
+    path: Option<String>,
+    /// The file that holds the document.
+    spec: String,
 }
 
 #[derive(Deserialize)]
@@ -444,21 +462,21 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         }
     }
     let mut routes: Vec<Route> = Vec::new();
+    let mut notes = Vec::new();
     for (tenant, file) in file.tenants {
         check.short_name(&format!("tenants.{tenant}"), &tenant);
+        let shared = Shared {
+            tenant: &tenant,
+            hosts: &hosts,
+            domain: domain.as_deref(),
+            connected,
+            timeout,
+            concurrency,
+            rate: default_rate,
+        };
         for (name, raw) in file.routes {
             let at = format!("tenants.{tenant}.routes.{name}");
             check.short_name(&at, &name);
-            check.short_name(&format!("{at}.to"), &raw.to);
-            let access = access(&mut check, &at, raw.access, connected);
-            let host = raw.host.to_ascii_lowercase();
-            let own = hosts.get(&host) == Some(&tenant)
-                || domain
-                    .as_ref()
-                    .is_some_and(|domain| host == format!("{tenant}.{domain}"));
-            if !own {
-                check.fail(&format!("{at}.host"), "is not a host of this tenant");
-            }
             let (path, below) = match raw.path.strip_suffix("/*") {
                 Some(path) => (path.to_string(), true),
                 None => (raw.path.clone(), false),
@@ -467,48 +485,14 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
                 let problem = "must be a path such as /orders, or end in /*";
                 check.fail(&format!("{at}.path"), problem);
             }
-            let methods = raw
-                .methods
-                .map(|methods| methods_of(&mut check, &at, methods));
-            let field = format!("{at}.timeout");
-            let timeout = check.value(&field, raw.timeout, timeout, duration);
-            if timeout.is_zero() {
-                check.fail(&field, "must be longer than zero");
-            }
-            let concurrency = raw.concurrency.unwrap_or(concurrency);
-            if concurrency == 0 {
-                check.fail(&format!("{at}.concurrency"), "must be at least 1");
-            }
-            let allow_from = raw.allow_from.map(|raw| {
-                let field = format!("{at}.allow_from");
-                if raw.is_empty() {
-                    check.fail(&field, "must name an address, or be left out");
-                }
-                networks(&mut check, &field, &raw)
-            });
-            let cors = raw.cors.map(|raw| cors(&mut check, &at, raw));
-            let rate = rate(&mut check, &at, raw.rate, default_rate);
-            let route = Route {
-                tenant: tenant.clone(),
-                name,
-                host,
-                path,
-                below,
-                methods,
-                to: raw.to,
-                access,
-                allow_from: allow_from.unwrap_or_default(),
-                rate,
-                cors,
-                timeout,
-                concurrency,
-            };
-            // Otherwise the order in the file would decide, which nobody sees.
-            if let Some(other) = routes.iter().find(|other| route::clash(other, &route)) {
-                let problem = format!("fits the same requests as `{}`", other.name);
-                check.fail(&at, &problem);
-            }
-            routes.push(route);
+            let mut route = shared.route(&mut check, &at, name, raw);
+            (route.path, route.below) = (path, below);
+            add(&mut check, &mut routes, &at, route);
+        }
+        for (name, api) in file.apis {
+            let at = format!("tenants.{tenant}.apis.{name}");
+            check.short_name(&at, &name);
+            shared.api(&mut check, &at, &name, &api, &mut routes, &mut notes);
         }
     }
     let tracing = check.tracing(file.tracing);
@@ -517,6 +501,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         server,
         roundhouse: Roundhouse { url, token },
         routes,
+        notes,
         tracing,
         hosts: names,
         storage,
@@ -598,6 +583,138 @@ fn authorizer(check: &mut Check, access: &str, raw: AuthorizerFile) -> Authorize
         keep,
         timeout,
     }
+}
+
+/// What all routes of a tenant are made with.
+struct Shared<'a> {
+    tenant: &'a str,
+    hosts: &'a BTreeMap<String, String>,
+    domain: Option<&'a str>,
+    connected: bool,
+    timeout: Duration,
+    concurrency: u32,
+    rate: Rate,
+}
+
+impl Shared<'_> {
+    /// A route as written, but for its path, which the caller sets.
+    fn route(&self, check: &mut Check, at: &str, name: String, raw: RouteFile) -> Route {
+        let tenant = self.tenant;
+        check.short_name(&format!("{at}.to"), &raw.to);
+        let access = access(check, at, raw.access, self.connected);
+        let host = raw.host.to_ascii_lowercase();
+        let own = self.hosts.get(&host).is_some_and(|owner| owner == tenant)
+            || self
+                .domain
+                .is_some_and(|domain| host == format!("{tenant}.{domain}"));
+        if !own {
+            check.fail(&format!("{at}.host"), "is not a host of this tenant");
+        }
+        let methods = raw.methods.map(|methods| methods_of(check, at, methods));
+        let field = format!("{at}.timeout");
+        let timeout = check.value(&field, raw.timeout, self.timeout, duration);
+        if timeout.is_zero() {
+            check.fail(&field, "must be longer than zero");
+        }
+        let concurrency = raw.concurrency.unwrap_or(self.concurrency);
+        if concurrency == 0 {
+            check.fail(&format!("{at}.concurrency"), "must be at least 1");
+        }
+        let allow_from = raw.allow_from.map(|raw| {
+            let field = format!("{at}.allow_from");
+            if raw.is_empty() {
+                check.fail(&field, "must name an address, or be left out");
+            }
+            networks(check, &field, &raw)
+        });
+        let cors = raw.cors.map(|raw| cors(check, at, raw));
+        let rate = rate(check, at, raw.rate, self.rate);
+        Route {
+            tenant: tenant.to_string(),
+            name,
+            host,
+            path: String::new(),
+            below: false,
+            methods,
+            to: raw.to,
+            access,
+            allow_from: allow_from.unwrap_or_default(),
+            rate,
+            cors,
+            timeout,
+            concurrency,
+            operation: None,
+        }
+    }
+
+    /// A route for each operation of the API's document.
+    fn api(
+        &self,
+        check: &mut Check,
+        at: &str,
+        api: &str,
+        raw: &ApiFile,
+        routes: &mut Vec<Route>,
+        notes: &mut Vec<String>,
+    ) {
+        let prefix = raw.path.as_deref().unwrap_or_default();
+        let plain = prefix.is_empty()
+            || prefix.starts_with('/') && !prefix.ends_with('/') && route::is_plain(prefix);
+        if !plain {
+            check.fail(&format!("{at}.path"), "must be a path such as /catalog");
+        }
+        let field = format!("{at}.spec");
+        let text = match std::fs::read_to_string(&raw.spec) {
+            Ok(text) => text,
+            Err(problem) => return check.fail(&field, &format!("{}: {problem}", raw.spec)),
+        };
+        let document = Document::read(&text, prefix);
+        for problem in &document.problems {
+            check.fail(&field, problem);
+        }
+        if !document.described.is_empty() {
+            let all: Vec<&str> = document.described.iter().map(String::as_str).collect();
+            let all = all.join(", ");
+            notes.push(format!("{}/{api}: only describes: {all}", self.tenant));
+        }
+        for found in document.operations {
+            let at = format!("{at}.{}", found.at);
+            let mut fields = found.extension;
+            let Some(function) = fields.remove("function") else {
+                check.fail(&format!("{at}.x-marshalyard"), "needs `function`");
+                continue;
+            };
+            fields.insert("to".into(), function);
+            fields.insert("host".into(), raw.host.clone().into());
+            fields.insert("path".into(), "/".into());
+            fields.insert("methods".into(), vec![found.method.as_str()].into());
+            let raw: RouteFile = match serde_json::from_value(fields.into()) {
+                Ok(raw) => raw,
+                Err(problem) => {
+                    check.fail(&format!("{at}.x-marshalyard"), &problem.to_string());
+                    continue;
+                }
+            };
+            let name = format!("{api}.{}", found.id);
+            let mut route = self.route(check, &format!("{at}.x-marshalyard"), name, raw);
+            if found.secured && route.access == Access::Public {
+                let problem = "`security` promises a login, and `access: public` asks for none";
+                check.fail(&at, problem);
+            }
+            route.path = found.path;
+            route.operation = Some(Arc::new(found.operation));
+            add(check, routes, &at, route);
+        }
+    }
+}
+
+fn add(check: &mut Check, routes: &mut Vec<Route>, at: &str, route: Route) {
+    // Otherwise the order in the file would decide, which nobody sees.
+    if let Some(other) = routes.iter().find(|other| route::clash(other, &route)) {
+        let problem = format!("fits the same requests as `{}`", other.name);
+        check.fail(at, &problem);
+    }
+    routes.push(route);
 }
 
 fn networks(check: &mut Check, field: &str, texts: &[String]) -> Vec<Network> {

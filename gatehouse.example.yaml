@@ -44,6 +44,11 @@ tenants:
         #   headers: [content-type, authorization]
         #   credentials: false
         #   max_age: 1h
+    # apis:                                # many routes, from an OpenAPI 3.1 document
+    #   catalog:
+    #     host: shop.example
+    #     path: /catalog                   # in front of the document's paths
+    #     spec: /etc/gatehouse/catalog.yaml
 # tracing:
 #   endpoint: http://collector:4318/v1/traces
 #   sample: 0.1
