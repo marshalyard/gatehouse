@@ -95,6 +95,24 @@ sends its token in `Marshalyard-Token`, made with `stationmaster token --for gat
 they are in `ce-caller`. With `logbook`, each refusal is a line about its route, with the answer's trace ID; at most
 60 a minute for a route.
 
+## With signalbox
+
+With a `signalbox` section, hosts, routes and APIs come from signalbox while gatehouse runs, and `hosts` and `tenants`
+in the file are an error. `domain` and `defaults` stay in the file.
+
+```yaml
+signalbox:
+  url: http://signalbox:8050
+  public_key: "9f2a…"            # signalbox prints it when it starts
+```
+
+- **Each item is taken or refused alone.** What is refused stays as it was, and signalbox is told why.
+- **An API's document is first read by a process of its own,** which gets five seconds and nothing of gatehouse's
+  environment. One that hangs or crashes there is refused, and nobody else waits for it.
+- **A route needs a host that its tenant has.** `<label>.<domain>` can only be the tenant's of that name.
+- **Until gatehouse knows what is served,** it answers `503` and `/readyz` says why. Later it starts from the copy in
+  `storage`, also without signalbox.
+
 ## With an authorizer
 
 ```yaml
@@ -149,11 +167,11 @@ function's, has `Gatehouse-Refused` too:
   changes nothing at all, and gatehouse does not start with it.
 - `gatehouse_reloads_total` counts reloads by `result`: `whole`, `partly` or `refused`. The log says what was wrong,
   and `gatehouse check` refuses any mistake.
-- A change of the addresses, `stationmaster`, `storage`, `logbook` or `tracing` needs a restart.
+- A change of the addresses, `stationmaster`, `signalbox`, `storage`, `logbook` or `tracing` needs a restart.
 
 ## Development
 
-`cargo test` runs it all, with stand-ins for roundhouse and stationmaster. `tests/image.sh` checks the container image.
+`cargo test` runs it all, with stand-ins for roundhouse, stationmaster and signalbox. `tests/image.sh` checks the container image.
 
 ## Licence
 

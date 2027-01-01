@@ -12,10 +12,11 @@ use http::{Method, Uri};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
+use serde_json::Value;
 pub use telegraph::config::Errors;
 use telegraph::config::{
-    address, duration, parse, size, Check, Logbook, LogbookFile, StationmasterFile, Tracing,
-    TracingFile,
+    address, duration, parse, size, Check, Logbook, LogbookFile, Signalbox, SignalboxFile,
+    StationmasterFile, Tracing, TracingFile,
 };
 use telegraph::guard::Settings;
 
@@ -35,10 +36,40 @@ pub struct Config {
     pub storage: PathBuf,
     /// Who says who may call. Without it, only open routes are possible.
     pub stationmaster: Option<Settings>,
+    /// Who says what is served. Without it, the file does.
+    pub signalbox: Option<Signalbox>,
+    /// With it, each tenant has `<tenant>.<domain>` too.
+    pub domain: Option<String>,
+    /// For what a route does not say itself.
+    pub defaults: Defaults,
     /// Where its lines go, besides standard error.
     pub logbook: Option<Logbook>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Defaults {
+    pub timeout: Duration,
+    pub concurrency: u32,
+    pub rate: Rate,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        let second = |count| Limit {
+            count,
+            per: Duration::from_secs(1),
+        };
+        Self {
+            timeout: Duration::from_secs(30),
+            concurrency: 32,
+            rate: Rate {
+                per_client: second(20),
+                all: second(200),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +267,7 @@ struct File {
     #[serde(default)]
     storage: StorageFile,
     stationmaster: Option<StationmasterFile>,
+    signalbox: Option<SignalboxFile>,
     logbook: Option<LogbookFile>,
 }
 
@@ -441,28 +473,25 @@ pub fn load_over(
 
     let connected = file.stationmaster.is_some();
     let stationmaster = check.stationmaster(file.stationmaster);
+    let told = file.signalbox.is_some();
+    let signalbox = check.signalbox(file.signalbox, connected);
+    if told && !(file.hosts.is_empty() && file.tenants.is_empty()) {
+        let problem = "come from signalbox; remove `hosts` and `tenants` here";
+        check.fail("signalbox", problem);
+    }
     let logbook = file.logbook.and_then(|raw| check.logbook(raw));
     let default = PathBuf::from("/var/lib/gatehouse");
     let storage = check.value("storage.path", file.storage.path, default, |text| {
         Ok(PathBuf::from(text))
     });
 
-    let timeout = check.value(
-        "defaults.timeout",
-        file.defaults.timeout,
-        Duration::from_secs(30),
-        duration,
-    );
-    let concurrency = file.defaults.concurrency.unwrap_or(32);
-    let second = |count| Limit {
-        count,
-        per: Duration::from_secs(1),
+    let raw = file.defaults;
+    let built_in = Defaults::default();
+    let defaults = Defaults {
+        timeout: check.value("defaults.timeout", raw.timeout, built_in.timeout, duration),
+        concurrency: raw.concurrency.unwrap_or(built_in.concurrency),
+        rate: rate(&mut check, "defaults", raw.rate, built_in.rate),
     };
-    let built_in = Rate {
-        per_client: second(20),
-        all: second(200),
-    };
-    let default_rate = rate(&mut check, "defaults", file.defaults.rate, built_in);
 
     let mut domain = file.domain;
     if let Some(name) = &mut domain {
@@ -509,30 +538,15 @@ pub fn load_over(
             hosts: &hosts,
             domain: domain.as_deref(),
             connected,
-            timeout,
-            concurrency,
-            rate: default_rate,
+            defaults,
         };
         let mut items = Vec::new();
         for (name, raw) in file.routes {
             let mut check = Check::new(env);
             let at = format!("tenants.{tenant}.routes.{name}");
             check.short_name(&at, &name);
-            let (path, below) = match raw.path.strip_suffix("/*") {
-                Some(path) => (path.to_string(), true),
-                None => (raw.path.clone(), false),
-            };
-            let plain = raw.path.starts_with('/') && route::is_plain(&path);
-            if !plain {
-                let problem = "must be a path such as /orders, or end in /*";
-                check.fail(&format!("{at}.path"), problem);
-            }
-            let item = format!("routes.{name}");
-            let place = plain.then(|| shared.place(&item, &raw.host, &path, below));
-            let mut route = shared.route(&mut check, &at, name, raw);
-            (route.path, route.below) = (path, below);
-            route.item.clone_from(&item);
-            items.push(Item::new(item, at, place.flatten(), check, vec![route]));
+            let (route, place) = shared.written(&mut check, &at, &name, raw);
+            items.push(Item::new(route.item.clone(), at, place, check, vec![route]));
         }
         for (name, api) in file.apis {
             let mut check = Check::new(env);
@@ -540,7 +554,14 @@ pub fn load_over(
             check.short_name(&at, &name);
             let item = format!("apis.{name}");
             let mut own = Vec::new();
-            shared.api(&mut check, &at, &name, &api, &mut own, &mut notes);
+            match std::fs::read_to_string(&api.spec) {
+                Ok(text) => {
+                    own = shared.api(&mut check, &at, &name, &api, &text, &mut notes);
+                }
+                Err(problem) => {
+                    check.fail(&format!("{at}.spec"), &format!("{}: {problem}", api.spec));
+                }
+            }
             for route in &mut own {
                 route.item.clone_from(&item);
             }
@@ -568,6 +589,9 @@ pub fn load_over(
         hosts: names,
         storage,
         stationmaster,
+        signalbox,
+        domain,
+        defaults,
         logbook,
     });
     // One who repairs it wants to know of all.
@@ -579,6 +603,56 @@ pub fn load_over(
     let config = check.finish(config).map_err(wrong)?;
     let config = config.ok_or_else(|| Errors(vec!["roundhouse.url: is missing".into()]))?;
     Ok(Loaded { config, problems })
+}
+
+/// The kinds of items that a tenant has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Route,
+    /// Its `spec` is the document itself.
+    Api,
+}
+
+/// The routes of one item that signalbox sent, as if its tenant had the host. Whether it has is not
+/// looked at here.
+pub fn read_item(
+    defaults: &Defaults,
+    connected: bool,
+    kind: Kind,
+    (tenant, name): (&str, &str),
+    spec: &Value,
+) -> Result<Vec<Route>, String> {
+    // Nothing of this process's environment may get into what a tenant wrote.
+    let nothing = |_: &str| None;
+    let mut check = Check::new(&nothing);
+    let host = spec["host"].as_str().unwrap_or_default();
+    let host = host.to_ascii_lowercase();
+    let hosts = BTreeMap::from([(host, tenant.to_string())]);
+    let shared = Shared {
+        tenant,
+        hosts: &hosts,
+        domain: None,
+        connected,
+        defaults: *defaults,
+    };
+    check.short_name("name", name);
+    let mut routes = Vec::new();
+    match kind {
+        Kind::Route => {
+            let raw: RouteFile = serde_json::from_value(spec.clone()).map_err(|p| p.to_string())?;
+            let (route, _) = shared.written(&mut check, "route", name, raw);
+            routes.push(route);
+        }
+        Kind::Api => {
+            let raw: ApiFile = serde_json::from_value(spec.clone()).map_err(|p| p.to_string())?;
+            let text = raw.spec.clone();
+            routes = shared.api(&mut check, "api", name, &raw, &text, &mut Vec::new());
+            for route in &mut routes {
+                route.item = format!("apis.{name}");
+            }
+        }
+    }
+    check.finish(routes).map_err(|errors| errors.to_string())
 }
 
 /// What a tenant wrote under one name: a route, or an API with all of its routes.
@@ -657,7 +731,7 @@ fn together(items: Vec<Item>, before: Vec<Route>, problems: &mut Vec<String>) ->
     }
 }
 
-fn clashing<'a>(routes: &'a [Route], one: &Route) -> Option<&'a Route> {
+pub(crate) fn clashing<'a>(routes: &'a [Route], one: &Route) -> Option<&'a Route> {
     routes.iter().find(|other| route::clash(other, one))
 }
 
@@ -742,9 +816,7 @@ struct Shared<'a> {
     hosts: &'a BTreeMap<String, String>,
     domain: Option<&'a str>,
     connected: bool,
-    timeout: Duration,
-    concurrency: u32,
-    rate: Rate,
+    defaults: Defaults,
 }
 
 impl Shared<'_> {
@@ -771,13 +843,37 @@ impl Shared<'_> {
             to: String::new(),
             access: Access::Public,
             allow_from: Vec::new(),
-            rate: self.rate,
+            rate: self.defaults.rate,
             cors: None,
-            timeout: self.timeout,
-            concurrency: self.concurrency,
+            timeout: self.defaults.timeout,
+            concurrency: self.defaults.concurrency,
             operation: None,
             own: Some(Own::Unavailable),
         })
+    }
+
+    /// A route as written, and what keeps its place if something is wrong with it.
+    fn written(
+        &self,
+        check: &mut Check,
+        at: &str,
+        name: &str,
+        raw: RouteFile,
+    ) -> (Route, Option<Route>) {
+        let (path, below) = match raw.path.strip_suffix("/*") {
+            Some(path) => (path.to_string(), true),
+            None => (raw.path.clone(), false),
+        };
+        let plain = raw.path.starts_with('/') && route::is_plain(&path);
+        if !plain {
+            let problem = "must be a path such as /orders, or end in /*";
+            check.fail(&format!("{at}.path"), problem);
+        }
+        let item = format!("routes.{name}");
+        let place = plain.then(|| self.place(&item, &raw.host, &path, below));
+        let mut route = self.route(check, at, name.to_string(), raw);
+        (route.path, route.below, route.item) = (path, below, item);
+        (route, place.flatten())
     }
 
     /// A route as written, but for its path, which the caller sets.
@@ -791,11 +887,11 @@ impl Shared<'_> {
         }
         let methods = raw.methods.map(|methods| methods_of(check, at, methods));
         let field = format!("{at}.timeout");
-        let timeout = check.value(&field, raw.timeout, self.timeout, duration);
+        let timeout = check.value(&field, raw.timeout, self.defaults.timeout, duration);
         if timeout.is_zero() {
             check.fail(&field, "must be longer than zero");
         }
-        let concurrency = raw.concurrency.unwrap_or(self.concurrency);
+        let concurrency = raw.concurrency.unwrap_or(self.defaults.concurrency);
         if concurrency == 0 {
             check.fail(&format!("{at}.concurrency"), "must be at least 1");
         }
@@ -807,7 +903,7 @@ impl Shared<'_> {
             networks(check, &field, &raw)
         });
         let cors = raw.cors.map(|raw| cors(check, at, raw));
-        let rate = rate(check, at, raw.rate, self.rate);
+        let rate = rate(check, at, raw.rate, self.defaults.rate);
         Route {
             tenant: tenant.to_string(),
             name,
@@ -835,19 +931,16 @@ impl Shared<'_> {
         at: &str,
         api: &str,
         raw: &ApiFile,
-        routes: &mut Vec<Route>,
+        text: &str,
         notes: &mut Vec<String>,
-    ) {
+    ) -> Vec<Route> {
+        let mut routes = Vec::new();
         let prefix = raw.path.as_deref().unwrap_or_default();
         if !is_prefix(prefix) {
             check.fail(&format!("{at}.path"), "must be a path such as /catalog");
         }
         let field = format!("{at}.spec");
-        let text = match std::fs::read_to_string(&raw.spec) {
-            Ok(text) => text,
-            Err(problem) => return check.fail(&field, &format!("{}: {problem}", raw.spec)),
-        };
-        let document = Document::read(&text, prefix);
+        let document = Document::read(text, prefix);
         for problem in &document.problems {
             check.fail(&field, problem);
         }
@@ -882,28 +975,31 @@ impl Shared<'_> {
             }
             route.path = found.path;
             route.operation = Some(Arc::new(found.operation));
-            add(check, routes, &at, route);
+            add(check, &mut routes, &at, route);
         }
         let Some(path) = &raw.publish else {
-            return;
+            return routes;
         };
         let field = format!("{at}.publish");
         if !path.starts_with('/') || path.ends_with('/') || !route::is_plain(path) {
-            return check.fail(&field, "must be a path such as /openapi.json");
+            check.fail(&field, "must be a path such as /openapi.json");
+            return routes;
         }
         let fields = serde_json::json!({
             "host": raw.host, "to": "document", "access": "public",
             "path": "/", "methods": ["GET", "HEAD"],
         });
         let Ok(fields) = serde_json::from_value::<RouteFile>(fields) else {
-            return check.fail(&field, "cannot be served");
+            check.fail(&field, "cannot be served");
+            return routes;
         };
         // No operation can have `~` in its name.
         let mut route = self.route(check, &field, format!("{api}~document"), fields);
         route.to.clear();
         route.path = format!("{prefix}{path}");
         route.own = Some(Own::Document(document.public.into()));
-        add(check, routes, &field, route);
+        add(check, &mut routes, &field, route);
+        routes
     }
 }
 
@@ -997,7 +1093,7 @@ fn methods_of(check: &mut Check, at: &str, names: Vec<String>) -> Vec<Method> {
     methods.collect()
 }
 
-fn is_host(text: &str) -> bool {
+pub(crate) fn is_host(text: &str) -> bool {
     let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.';
     (1..=253).contains(&text.len())
         && text.chars().all(valid)

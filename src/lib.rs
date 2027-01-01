@@ -16,3 +16,4 @@ mod rate;
 mod route;
 mod schema;
 pub mod server;
+pub mod signalbox;

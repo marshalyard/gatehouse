@@ -1,9 +1,11 @@
 //! gatehouse: the API gateway.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use gatehouse::config::{self, Config, Loaded, Own};
 use gatehouse::server::{Reload, Server};
+use gatehouse::signalbox::{self, Checking};
 use telegraph::log::Shipper;
 use telegraph::{info, process, warn};
 use tokio::sync::oneshot;
@@ -12,6 +14,9 @@ const USAGE: &str = "usage:
   gatehouse run <config.yaml>
   gatehouse check <config.yaml>
   gatehouse --version | --help";
+
+/// How long the document of an API may be read.
+const CHECK: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +32,10 @@ fn main() -> ExitCode {
         }
         ["check", path] => load(path).map(|config| print!("{}", table(&config))),
         ["run", path] => run(path),
+        // Not for people: what `run` has a document read by.
+        ["check-api"] => {
+            signalbox::check_api(std::io::stdin().lock()).map(|answer| println!("{answer}"))
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -85,7 +94,9 @@ fn table(config: &Config) -> String {
             route.path,
         ));
     }
-    if table.is_empty() {
+    if config.signalbox.is_some() {
+        table.push_str("signalbox says what is served\n");
+    } else if table.is_empty() {
         table.push_str("no routes\n");
     }
     for note in &config.notes {
@@ -129,6 +140,22 @@ async fn serve(path: &str, mut config: Config) -> Result<(), String> {
     let server = tokio::spawn(server.run_until(async {
         let _ = stopped.await;
     }));
+    let following = match (&config.signalbox, own) {
+        (Some(_), Some(own)) => {
+            let checking = Checking {
+                program: std::env::current_exe().map_err(failed)?,
+                time: CHECK,
+            };
+            // All that was saved is read before anything is served.
+            let followed = tokio::select! {
+                followed = signalbox::follow(&config, state.clone(), own, checking) => followed,
+                () = end.asked() => return Ok(()),
+            };
+            let (served, follow) = followed.map_err(failed)?;
+            Some((served, tokio::spawn(follow)))
+        }
+        _ => None,
+    };
     loop {
         tokio::select! {
             () = hang_up.asked() => match load_over(path, Some(&config)) {
@@ -136,8 +163,20 @@ async fn serve(path: &str, mut config: Config) -> Result<(), String> {
                     if new.stationmaster != started_with {
                         warn!("a change of stationmaster needs a restart");
                     }
+                    if new.signalbox != config.signalbox {
+                        warn!("a change of signalbox needs a restart");
+                        state.reloaded(Reload::Refused);
+                        continue;
+                    }
                     config = new;
-                    state.reload(config.clone());
+                    match &following {
+                        Some((served, _)) => {
+                            let (served, config) = (served.clone(), config.clone());
+                            // Reads all documents again, which may take a moment.
+                            let _ = tokio::task::spawn_blocking(move || served.rebase(config)).await;
+                        }
+                        None => state.reload(config.clone()),
+                    }
                     state.reloaded(how);
                     info!("reloaded {path}");
                 }
@@ -150,6 +189,9 @@ async fn serve(path: &str, mut config: Config) -> Result<(), String> {
         }
     }
     info!("stopping");
+    if let Some((_, follow)) = &following {
+        follow.abort();
+    }
     let _ = stop.send(());
     let finish = async {
         let _ = server.await;

@@ -1,0 +1,572 @@
+//! Hosts, routes and APIs that signalbox says there are, with a signalbox and a stationmaster that do
+//! what the test says.
+
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use common::*;
+use gatehouse::config::{self, Config};
+use gatehouse::server::Server;
+use gatehouse::signalbox::{follow, Checking, Served};
+use serde_json::{json, Value};
+use telegraph::connection::Times;
+use telegraph::testing::{Followed, Stationmaster};
+use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_gatehouse");
+
+struct Yard {
+    signalbox: Followed,
+    stationmaster: Stationmaster,
+    folder: TempDir,
+    checking: Checking,
+    /// Lines of the config besides those that are needed.
+    rest: String,
+    running: Option<(Gate, Served, JoinHandle<()>)>,
+}
+
+impl Yard {
+    async fn stopped() -> Self {
+        let folder = TempDir::new().unwrap();
+        let (storage, keys) = (folder.path().join("data"), folder.path());
+        let times = Times::default();
+        let stationmaster = Stationmaster::new("gatehouse", &storage, keys, times).await;
+        let signalbox = Followed::new("signalbox", "gatehouse", &storage, keys, times).await;
+        Self {
+            signalbox,
+            stationmaster,
+            folder,
+            checking: Checking {
+                program: PROGRAM.into(),
+                time: Duration::from_secs(20),
+            },
+            rest: String::new(),
+            running: None,
+        }
+    }
+
+    async fn new() -> Self {
+        let mut yard = Self::stopped().await;
+        yard.start().await;
+        yard.signalbox.settled().await;
+        yard
+    }
+
+    fn config(&self, url: &str) -> Config {
+        let env = |name: &str| Some(format!("secret of {name}"));
+        config::load(&self.text(url), &env).unwrap()
+    }
+
+    fn text(&self, url: &str) -> String {
+        format!(
+            "server: {{ listen: '127.0.0.1:0', manage: '127.0.0.1:0' }}\n\
+             roundhouse: {{ url: '{url}' }}\n\
+             storage: {{ path: '{}' }}\n\
+             stationmaster: {{ url: 'http://{}', public_key: '{}' }}\n\
+             signalbox: {{ url: 'http://{}', public_key: '{}' }}\n{}",
+            self.folder.path().join("data").display(),
+            self.stationmaster.address,
+            self.stationmaster.identity.key.public(),
+            self.signalbox.address,
+            self.signalbox.identity.key.public(),
+            self.rest,
+        )
+    }
+
+    async fn start(&mut self) {
+        let (url, calls) = start_roundhouse().await;
+        let config = self.config(&url);
+        let server = Server::start(&config).await.unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let manage = server.manage_addr().unwrap().to_string();
+        let (state, own) = (server.state(), server.identity().unwrap());
+        let (stop, stopped) = oneshot::channel();
+        tokio::spawn(server.run_until(async {
+            let _ = stopped.await;
+        }));
+        let following = follow(&config, state.clone(), own, self.checking.clone());
+        let (served, following) = following.await.unwrap();
+        let following = tokio::spawn(following);
+        let gate = Gate {
+            address,
+            manage,
+            calls,
+            state,
+            stop,
+        };
+        self.running = Some((gate, served, following));
+    }
+
+    fn stop(&mut self) {
+        if let Some((_, _, following)) = self.running.take() {
+            following.abort();
+        }
+    }
+
+    fn gate(&self) -> &Gate {
+        &self.running.as_ref().unwrap().0
+    }
+
+    async fn set(&mut self, kind: &str, name: &str, spec: Value) {
+        self.signalbox.set(kind, name, spec);
+        self.signalbox.settled().await;
+    }
+
+    async fn host(&mut self, host: &str, tenant: &str) {
+        let name = format!("gatehouse::host/{host}");
+        self.set("host", &name, json!({ "tenant": tenant })).await;
+    }
+
+    async fn route(&mut self, tenant: &str, name: &str, spec: Value) {
+        let name = format!("gatehouse:{tenant}:route/{name}");
+        self.set("route", &name, spec).await;
+    }
+
+    async fn api(&mut self, tenant: &str, name: &str, spec: Value) {
+        let name = format!("gatehouse:{tenant}:api/{name}");
+        self.set("api", &name, spec).await;
+    }
+
+    async fn remove(&mut self, kind: &str, name: &str) {
+        self.signalbox.remove(kind, name);
+        self.signalbox.settled().await;
+    }
+
+    fn refused(&self) -> String {
+        let refused = self.signalbox.feed.seen().refused;
+        let lines = refused
+            .iter()
+            .map(|one| format!("{}: {}", one.id.name, one.reason));
+        lines.collect::<Vec<_>>().join("\n")
+    }
+
+    /// Waits until nothing is worked on, and gives what is refused.
+    async fn done(&self) -> String {
+        let feed = &self.signalbox.feed;
+        until("the work ends", || feed.seen().working.is_empty()).await;
+        self.refused()
+    }
+
+    async fn status(&self, host: &str, path: &str) -> u16 {
+        let address = &self.gate().address;
+        send(address, "GET", path, host, "", "").await.status
+    }
+
+    /// Waits for this answer, as what was worked on is served a moment later.
+    async fn becomes(&self, host: &str, path: &str, status: u16) {
+        let start = Instant::now();
+        loop {
+            let now = self.status(host, path).await;
+            if now == status {
+                return;
+            }
+            let late = start.elapsed() > Duration::from_secs(30);
+            assert!(!late, "{host}{path}: {now} {}", self.refused());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A program in place of the one that checks documents.
+    fn script(&self, lines: &str) -> PathBuf {
+        let path = self.folder.path().join("script");
+        std::fs::write(&path, format!("#!/bin/sh\n{lines}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+async fn until(what: &str, is_so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < Duration::from_secs(30), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn open(host: &str, path: &str) -> Value {
+    json!({ "host": host, "path": path, "to": "web", "access": "public" })
+}
+
+/// An API with one operation at this path.
+fn api(host: &str, path: &str) -> Value {
+    let document = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Items", "version": "1" },
+        "paths": { path: { "get": {
+            "operationId": "list",
+            "x-marshalyard": { "function": "items", "access": "public" },
+        } } },
+    });
+    json!({ "host": host, "path": "/api", "spec": document.to_string() })
+}
+
+#[tokio::test]
+async fn hosts_routes_and_apis_come_and_go_while_it_runs() {
+    let mut yard = Yard::new().await;
+    assert_eq!(yard.status("shop.example", "/").await, 404);
+    yard.host("shop.example", "shop").await;
+    yard.route("shop", "all", open("Shop.example", "/orders/*"))
+        .await;
+    yard.api("shop", "items", api("shop.example", "/items"))
+        .await;
+    assert_eq!(yard.done().await, "");
+    yard.becomes("shop.example", "/api/items", 200).await;
+    assert_eq!(
+        yard.gate().calls.last().target,
+        "/tenants/shop/functions/items/api/items"
+    );
+    assert_eq!(yard.status("shop.example", "/orders/1").await, 200);
+
+    yard.api("shop", "items", api("shop.example", "/things"))
+        .await;
+    yard.becomes("shop.example", "/api/things", 200).await;
+    assert_eq!(yard.status("shop.example", "/api/items").await, 404);
+
+    yard.remove("route", "gatehouse:shop:route/all").await;
+    yard.remove("api", "gatehouse:shop:api/items").await;
+    assert_eq!(yard.status("shop.example", "/orders/1").await, 404);
+    assert_eq!(yard.status("shop.example", "/api/things").await, 404);
+}
+
+#[tokio::test]
+async fn what_is_wrong_is_refused_and_what_was_there_goes_on() {
+    let mut yard = Yard::new().await;
+    yard.host("shop.example", "shop").await;
+    yard.route("shop", "all", open("shop.example", "/orders"))
+        .await;
+    yard.api("shop", "items", api("shop.example", "/items"))
+        .await;
+    yard.becomes("shop.example", "/api/items", 200).await;
+
+    let mut wrong = api("shop.example", "/items");
+    wrong["spec"] = "openapi: 2.0".into();
+    yard.api("shop", "items", wrong).await;
+    let mut unsaid = open("shop.example", "/orders");
+    unsaid["access"].take();
+    yard.route("shop", "all", unsaid).await;
+    let refused = yard.done().await;
+    assert!(refused.contains("gatehouse:shop:api/items: "), "{refused}");
+    assert!(refused.contains("gatehouse:shop:route/all: "), "{refused}");
+    for path in ["/orders", "/api/items"] {
+        assert_eq!(yard.status("shop.example", path).await, 200, "{path}");
+    }
+    // Also after a start, when only the copy is known.
+    yard.stop();
+    yard.start().await;
+    for path in ["/orders", "/api/items"] {
+        yard.becomes("shop.example", path, 200).await;
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_gets_nothing_on_the_host_of_another() {
+    let mut yard = Yard::new().await;
+    yard.host("shop.example", "shop").await;
+    yard.route("shop", "all", open("shop.example", "/orders"))
+        .await;
+    yard.route("thief", "all", open("shop.example", "/*")).await;
+    yard.route("thief", "case", open("SHOP.example", "/case"))
+        .await;
+    yard.api("thief", "items", api("shop.example", "/items"))
+        .await;
+    let refused = yard.done().await;
+    assert_eq!(
+        refused.matches("is not a host of this tenant").count(),
+        3,
+        "{refused}"
+    );
+    for path in ["/", "/case", "/api/items"] {
+        assert_eq!(yard.status("shop.example", path).await, 404, "{path}");
+    }
+    // Nor when the host moves: then all of its old tenant's is gone.
+    yard.host("shop.example", "thief").await;
+    yard.becomes("shop.example", "/other", 200).await;
+    yard.becomes("shop.example", "/orders", 200).await;
+    let target = yard.gate().calls.last().target;
+    assert!(target.starts_with("/tenants/thief/"), "{target}");
+}
+
+#[tokio::test]
+async fn names_that_hide_another_tenant_or_kind_are_refused() {
+    let mut yard = Yard::new().await;
+    yard.host("shop.example", "shop").await;
+    let spec = open("shop.example", "/a");
+    yard.set("route", "gatehouse:shop:api/all", spec.clone())
+        .await;
+    yard.set("route", "gatehouse:shop:route/a/b", spec.clone())
+        .await;
+    yard.set("route", "pointsman:shop:route/all", spec.clone())
+        .await;
+    yard.set(
+        "host",
+        "gatehouse:shop:host/b.example",
+        json!({ "tenant": "shop" }),
+    )
+    .await;
+    yard.set("secret", "gatehouse:shop:secret/x", spec).await;
+    assert_eq!(yard.done().await.lines().count(), 5, "{}", yard.refused());
+    assert_eq!(yard.status("shop.example", "/a").await, 404);
+}
+
+/// A name below the domain is its tenant's, whoever asks for it first.
+#[tokio::test]
+async fn a_name_below_the_domain_goes_to_its_own_tenant_only() {
+    let mut yard = Yard::stopped().await;
+    yard.rest = "domain: yard.example\n".into();
+    yard.start().await;
+    yard.route("shop", "all", open("shop.yard.example", "/*"))
+        .await;
+    yard.becomes("shop.yard.example", "/", 200).await;
+    yard.host("bank.yard.example", "shop").await;
+    yard.route("shop", "bank", open("bank.yard.example", "/*"))
+        .await;
+    let refused = yard.done().await;
+    assert_eq!(refused.lines().count(), 2, "{refused}");
+    assert_eq!(yard.status("bank.yard.example", "/").await, 404);
+    // What a proxy asks before it gets a certificate.
+    let manage = yard.gate().manage.clone();
+    let asks = |name: &'static str| {
+        let manage = manage.clone();
+        let path = format!("/hosts?domain={name}");
+        async move { send(&manage, "GET", &path, "manage", "", "").await.status }
+    };
+    assert_eq!(asks("shop.yard.example").await, 200);
+    assert_eq!(asks("bank.yard.example").await, 404);
+}
+
+#[tokio::test]
+async fn what_waits_for_something_else_is_served_once_it_is_there() {
+    let mut yard = Yard::new().await;
+    yard.route("shop", "all", open("shop.example", "/orders"))
+        .await;
+    assert!(yard.done().await.contains("is not a host of this tenant"));
+    yard.host("shop.example", "shop").await;
+    yard.becomes("shop.example", "/orders", 200).await;
+    // A route under another name: the new one comes before the old one goes.
+    yard.route("shop", "new", open("shop.example", "/orders"))
+        .await;
+    assert!(yard
+        .done()
+        .await
+        .contains("fits the same requests as `all`"));
+    yard.remove("route", "gatehouse:shop:route/all").await;
+    until("it is taken", || yard.refused().is_empty()).await;
+    assert_eq!(yard.status("shop.example", "/orders").await, 200);
+}
+
+/// A route that is not known yet could fall to a wider one, or look as if it were gone.
+#[tokio::test]
+async fn nothing_is_said_to_be_missing_before_all_is_known() {
+    let mut yard = Yard::stopped().await;
+    let right = yard.signalbox.address.clone();
+    yard.signalbox.address = "127.0.0.1:1".into();
+    yard.start().await;
+    assert_eq!(yard.status("shop.example", "/").await, 503);
+    let manage = yard.gate().manage.clone();
+    let ready = || async { send(&manage, "GET", "/readyz", "m", "", "").await };
+    let before = ready().await;
+    assert_eq!(before.status, 503);
+    assert!(before.body.contains("signalbox"), "{}", before.body);
+    yard.stop();
+
+    yard.signalbox.address = right;
+    yard.start().await;
+    yard.host("shop.example", "shop").await;
+    yard.route("shop", "all", open("shop.example", "/orders"))
+        .await;
+    yard.becomes("shop.example", "/orders", 200).await;
+    yard.stop();
+    // With the copy it needs no signalbox.
+    yard.signalbox.address = "127.0.0.1:1".into();
+    yard.start().await;
+    yard.becomes("shop.example", "/orders", 200).await;
+}
+
+#[tokio::test]
+async fn a_document_that_hangs_or_crashes_the_check_holds_up_nobody_else() {
+    for lines in ["sleep 600", "kill -SEGV $$", "echo nonsense", "exit 1"] {
+        let mut yard = Yard::stopped().await;
+        yard.checking.program = yard.script(lines);
+        yard.checking.time = Duration::from_secs(2);
+        yard.start().await;
+        yard.signalbox.settled().await;
+        yard.host("shop.example", "shop").await;
+        yard.host("bank.example", "bank").await;
+        for name in ["one", "two", "three"] {
+            yard.api("shop", name, api("shop.example", &format!("/{name}")))
+                .await;
+        }
+        let before = Instant::now();
+        yard.route("bank", "all", open("bank.example", "/*")).await;
+        yard.becomes("bank.example", "/", 200).await;
+        assert!(before.elapsed() < Duration::from_secs(1), "{lines}");
+        let refused = yard.done().await;
+        assert_eq!(
+            refused.matches("could not be checked").count(),
+            3,
+            "{refused}"
+        );
+        assert_eq!(yard.status("shop.example", "/api/one").await, 404);
+        yard.stop();
+    }
+}
+
+/// What runs the check is no way to the secrets of gatehouse.
+#[tokio::test]
+async fn nothing_of_gatehouses_environment_gets_into_an_item() {
+    let mut yard = Yard::stopped().await;
+    yard.checking.program = yard.script(&format!(
+        "env > '{}'\nexec '{PROGRAM}' \"$@\"",
+        yard.folder.path().join("env").display()
+    ));
+    yard.start().await;
+    yard.signalbox.settled().await;
+    yard.host("shop.example", "shop").await;
+    yard.route(
+        "shop",
+        "all",
+        json!({
+            "host": "shop.example", "path": "/a", "to": "web", "access": "public",
+            "allow_from": ["${HOME}"],
+        }),
+    )
+    .await;
+    yard.api("shop", "items", api("shop.example", "/items"))
+        .await;
+    yard.becomes("shop.example", "/api/items", 200).await;
+    let refused = yard.done().await;
+    assert!(
+        refused.contains("${HOME}") && !refused.contains("secret of"),
+        "{refused}"
+    );
+    let env = std::fs::read_to_string(yard.folder.path().join("env")).unwrap();
+    assert!(!env.contains("HOME=") && !env.contains("CARGO"), "{env}");
+}
+
+/// Reasons go to signalbox in one report, which one tenant must not fill.
+#[tokio::test]
+async fn a_reason_is_short_however_much_is_wrong() {
+    let mut yard = Yard::new().await;
+    yard.host("shop.example", "shop").await;
+    let mut wrong = open("shop.example", "/a");
+    wrong["allow_from"] = vec!["é".repeat(100); 500].into();
+    yard.route("shop", "all", wrong).await;
+    let refused = yard.done().await;
+    assert!((1..3000).contains(&refused.len()), "{}", refused.len());
+}
+
+#[tokio::test]
+async fn the_file_still_says_what_routes_leave_out() {
+    let mut yard = Yard::new().await;
+    yard.host("shop.example", "shop").await;
+    yard.route("shop", "all", open("shop.example", "/*")).await;
+    yard.api("shop", "items", api("shop.example", "/items"))
+        .await;
+    yard.becomes("shop.example", "/api/items", 200).await;
+    yard.rest = "defaults: { rate: { per_client: 1/h } }\n".into();
+    let (_, served, _) = yard.running.as_ref().unwrap();
+    served.rebase(yard.config("http://127.0.0.1:1"));
+    for path in ["/", "/api/items"] {
+        // roundhouse is another one now too.
+        assert_eq!(yard.status("shop.example", path).await, 503, "{path}");
+        assert_eq!(yard.status("shop.example", path).await, 429, "{path}");
+    }
+}
+
+#[test]
+fn the_file_says_nothing_of_tenants_beside_signalbox() {
+    let key = telegraph::identity::Key::open(&TempDir::new().unwrap().path().join("k")).unwrap();
+    let text = format!(
+        "roundhouse: {{ url: 'http://r:1' }}\n\
+         stationmaster: {{ url: 'http://s:1', public_key: '{0}' }}\n\
+         signalbox: {{ url: 'http://s:2', public_key: '{0}' }}\n",
+        key.public()
+    );
+    assert!(config::load(&text, &|_| None).is_ok());
+    let both = config::load(&format!("{text}{ROUTES}"), &|_| None);
+    assert!(both.unwrap_err().to_string().contains("signalbox: "));
+}
+
+/// The program itself: with a copy, a broken document, and a new config while it runs.
+#[tokio::test]
+async fn the_program_follows_signalbox() {
+    let mut yard = Yard::stopped().await;
+    let (url, _calls) = start_roundhouse().await;
+    let file = yard.folder.path().join("config.yaml");
+    std::fs::write(&file, yard.text(&url)).unwrap();
+    let start = || {
+        let mut child = std::process::Command::new(PROGRAM);
+        let child = child.arg("run").arg(&file).stderr(Stdio::piped());
+        let mut child = child.spawn().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let line = lines.find_map(|line| {
+            let line = line.unwrap();
+            Some(line.strip_prefix("listening on ")?.to_string())
+        });
+        std::thread::spawn(move || lines.for_each(drop));
+        let address = line.unwrap().split(';').next().unwrap().to_string();
+        (Running(child), address)
+    };
+    let (program, address) = start();
+    yard.host("shop.example", "shop").await;
+    yard.api("shop", "items", api("shop.example", "/items"))
+        .await;
+    assert_eq!(yard.done().await, "");
+    let mut wrong = api("shop.example", "/items");
+    wrong["spec"] = "{".into();
+    yard.api("shop", "items", wrong).await;
+    assert!(yard.done().await.contains("api.spec"), "{}", yard.refused());
+    let status = |address: String| async move {
+        let got = send(&address, "GET", "/api/items", "shop.example", "", "").await;
+        got.status
+    };
+    assert_eq!(status(address.clone()).await, 200);
+
+    // It goes on with what signalbox said when its own file changes.
+    let limited = format!(
+        "{}defaults: {{ rate: {{ per_client: 1/h }} }}\n",
+        yard.text(&url)
+    );
+    std::fs::write(&file, limited).unwrap();
+    let pid = program.0.id().to_string();
+    let hang_up = std::process::Command::new("kill")
+        .args(["-HUP", &pid])
+        .status();
+    assert!(hang_up.unwrap().success());
+    let begun = Instant::now();
+    while status(address.clone()).await != 429 {
+        assert!(begun.elapsed() < Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // And after a start without signalbox.
+    drop(program);
+    std::fs::write(
+        &file,
+        yard.text(&url)
+            .replace(&yard.signalbox.address, "127.0.0.1:1"),
+    )
+    .unwrap();
+    let (_program, address) = start();
+    let begun = Instant::now();
+    while status(address.clone()).await != 200 {
+        assert!(begun.elapsed() < Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

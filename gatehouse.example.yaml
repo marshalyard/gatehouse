@@ -50,6 +50,9 @@ tenants:
     #     path: /catalog                   # in front of the document's paths
     #     spec: /etc/gatehouse/catalog.yaml
     #     publish: /openapi.json           # gives the document, without `x-marshalyard`, to anyone
+# signalbox:                             # says what is served, in place of `hosts` and `tenants`
+#   url: http://signalbox:8050
+#   public_key: "9f2a…"
 # tracing:
 #   endpoint: http://collector:4318/v1/traces
 #   sample: 0.1

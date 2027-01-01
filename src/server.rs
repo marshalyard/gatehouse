@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context as Task, Poll};
 use std::time::{Duration, SystemTime};
@@ -71,6 +72,8 @@ const LINES: u32 = 60;
 /// What is served, and what is counted about it.
 pub struct State {
     config: Live<Config>,
+    /// Whether that is all. What signalbox says comes after the start.
+    known: AtomicBool,
     metrics: Metrics,
     running: Arc<Running>,
     client: Client<HttpConnector, Sent>,
@@ -90,6 +93,15 @@ impl State {
     /// Serves `config` from now on. A change of an address or of tracing needs a restart.
     pub fn reload(&self, config: Config) {
         self.config.replace(config);
+        self.known.store(true, Ordering::Release);
+    }
+
+    /// Whether it knows what is served, or why not.
+    pub fn readiness(&self) -> Result<(), String> {
+        match self.known.load(Ordering::Acquire) {
+            true => Ok(()),
+            false => Err("signalbox has not said yet what is served".into()),
+        }
     }
 
     /// Counts a reload once it is over, which is how one who asked for it sees that.
@@ -133,6 +145,7 @@ impl Server {
             listener: TcpListener::bind(config.server.listen).await?,
             manage: TcpListener::bind(config.server.manage).await?,
             state: Arc::new(State {
+                known: AtomicBool::new(config.signalbox.is_none()),
                 config: Live::new(config.clone()),
                 metrics: Metrics::default(),
                 running: Arc::default(),
@@ -235,7 +248,6 @@ impl Lines {
 struct Reason(String);
 
 fn operated(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>> {
-    // It is ready as soon as it listens: its routes are read before that.
     // What a proxy asks before it gets a certificate for a name.
     if request.uri().path() == "/hosts" {
         let config = state.config.get();
@@ -251,7 +263,7 @@ fn operated(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>>
         };
     }
     let metrics = || state.metrics.render(state.guard.as_deref());
-    operate(request, || Ok(()), metrics)
+    operate(request, || state.readiness(), metrics)
         .unwrap_or_else(|| answer(StatusCode::NOT_FOUND, "not found"))
 }
 
@@ -317,6 +329,10 @@ async fn handle(
     traceparent: &str,
     span: &mut Option<Active>,
 ) -> Response<Reply> {
+    if state.readiness().is_err() {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        return refuse(status, "unavailable", "not ready yet");
+    }
     // Held until the end, so that a reload changes nothing half way.
     let config = state.config.get();
     let (head, body) = request.into_parts();
