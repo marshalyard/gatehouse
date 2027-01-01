@@ -655,7 +655,6 @@ dependencies = [
  "regex",
  "rustix",
  "serde",
- "serde-saphyr",
  "serde_json",
  "telegraph",
  "tempfile",
@@ -2007,7 +2006,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 [[package]]
 name = "telegraph"
 version = "0.0.0"
-source = "git+https://github.com/marshalyard/telegraph?tag=v0.22.0#03c3f888284e245785f924e6802c1ecafa16cffd"
+source = "git+https://github.com/marshalyard/telegraph?tag=v0.23.0#3bf8003513213b6eb010ee2ca3d6e3fe2694d81c"
 dependencies = [
  "bytes",
  "cedar-policy",

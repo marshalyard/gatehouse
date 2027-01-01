@@ -427,7 +427,8 @@ fn a_document_that_unfolds_without_end_is_refused() {
         document.push_str(&format!("  a{n}: &a{n} [{many}]\n"));
     }
     document.push_str("paths: {}\n");
-    assert!(load(&document, "", NONE).is_err());
+    let problems = load(&document, "", NONE).unwrap_err().to_string();
+    assert!(problems.contains("use `$ref`"), "{problems}");
 }
 
 #[tokio::test]

@@ -10,22 +10,18 @@ use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::{Map, Value};
+use telegraph::openapi::{extension, parse, EXTENSION, METHODS};
 
 use crate::checker::Checker;
 use crate::schema::Schema;
 use crate::{forward, route};
 
-/// The largest document.
-const LARGEST: usize = 512 << 10;
 const MOST_OPERATIONS: usize = 500;
 /// Of all schemas of a document together, as gatehouse holds the documents of all tenants.
 const MOST_SCHEMAS: usize = 100_000;
 
-const METHODS: [&str; 8] = [
-    "get", "put", "post", "delete", "options", "head", "patch", "trace",
-];
 /// What `x-marshalyard` may say about operations.
-const EXTENSION: [&str; 6] = [
+const SAYS: [&str; 6] = [
     "function",
     "access",
     "timeout",
@@ -109,13 +105,7 @@ pub struct Document {
 impl Document {
     pub fn read(text: &str, prefix: &str) -> Self {
         let mut all = Self::default();
-        if text.len() > LARGEST {
-            all.problems.push("is larger than 512 KiB".into());
-            return all;
-        }
-        // OpenAPI means YAML 1.2: `n`, `no` and `on` are texts. Snippets would quote the file.
-        let options = serde_saphyr::options! { with_snippet: false, strict_booleans: true };
-        match serde_saphyr::from_str_with_options::<Value>(text, options) {
+        match parse(text) {
             Ok(document) => {
                 all.public = public(&document);
                 all.root = document.clone();
@@ -124,7 +114,7 @@ impl Document {
                     all.problem("document", "its schemas are too large");
                 }
             }
-            Err(problem) => all.problems.push(problem.to_string()),
+            Err(problem) => all.problems.push(problem),
         }
         all
     }
@@ -146,7 +136,7 @@ impl Document {
             return None;
         };
         for key in map.keys() {
-            let other = key.starts_with("x-") && key != "x-marshalyard";
+            let other = key.starts_with("x-") && key != EXTENSION;
             if notes.contains(&key.as_str()) || other {
                 self.described.insert(key.clone());
             } else if !used.contains(&key.as_str()) {
@@ -163,13 +153,7 @@ impl Document {
             self.problem("openapi", what);
             return;
         }
-        let used = [
-            "openapi",
-            "paths",
-            "components",
-            "security",
-            "x-marshalyard",
-        ];
+        let used = ["openapi", "paths", "components", "security", EXTENSION];
         let notes = ["info", "tags", "servers", "externalDocs"];
         let Some(root) = self.map("document", document, &used, &notes) else {
             return;
@@ -180,12 +164,12 @@ impl Document {
             let notes = ["responses", "headers", "examples", "links"];
             self.map("components", components, &used, &notes);
         }
-        let shared = root.get("x-marshalyard");
-        let shared = shared.and_then(|value| self.extension("x-marshalyard", value));
-        let shared = shared.unwrap_or_default();
-        if shared.contains_key("access") {
-            let what = "is written for each operation, not for all";
-            self.problem("x-marshalyard.access", what);
+        if let Some(shared) = root.get(EXTENSION) {
+            self.extension(EXTENSION, shared);
+            if shared.get("access").is_some() {
+                let what = "is written for each operation, not for all";
+                self.problem("x-marshalyard.access", what);
+            }
         }
         let Some(paths) = root.get("paths").and_then(Value::as_object) else {
             self.problem("paths", "is missing, or not a map");
@@ -222,7 +206,7 @@ impl Document {
                     "parameters",
                     "requestBody",
                     "security",
-                    "x-marshalyard",
+                    EXTENSION,
                 ];
                 let notes = [
                     "tags",
@@ -245,11 +229,9 @@ impl Document {
                 } else if !ids.insert(id.clone()) {
                     self.problem(&format!("{at}.operationId"), "is used twice");
                 }
-                let mut extension = shared.clone();
-                let own = operation.get("x-marshalyard");
-                let at_own = format!("{at}.x-marshalyard");
-                let own = own.and_then(|value| self.extension(&at_own, value));
-                extension.extend(own.unwrap_or_default());
+                if let Some(own) = operation.get(EXTENSION) {
+                    self.extension(&format!("{at}.{EXTENSION}"), own);
+                }
 
                 // Its own parameters take the place of the path's.
                 let mut parameters = BTreeMap::new();
@@ -294,7 +276,7 @@ impl Document {
                     path: full,
                     method: method.to_ascii_uppercase().parse().unwrap_or(Method::TRACE),
                     id,
-                    extension,
+                    extension: extension(document, operation),
                     secured,
                     operation: Operation {
                         prefix: prefix.to_string(),
@@ -310,19 +292,16 @@ impl Document {
         }
     }
 
-    fn extension(&mut self, at: &str, value: &Value) -> Option<Map<String, Value>> {
+    /// Notes what is wrong with what `x-marshalyard` says.
+    fn extension(&mut self, at: &str, value: &Value) {
         let Some(map) = value.as_object() else {
-            self.problem(at, "must be a map");
-            return None;
+            return self.problem(at, "must be a map");
         };
         for key in map.keys() {
-            if !EXTENSION.contains(&key.as_str()) {
+            if !SAYS.contains(&key.as_str()) {
                 self.problem(at, format!("`{key}` is not supported"));
             }
         }
-        let mut map = map.clone();
-        map.retain(|key, _| EXTENSION.contains(&key.as_str()));
-        Some(map)
     }
 
     /// The names of the parameters of a path.
@@ -507,13 +486,13 @@ impl Document {
 fn public(document: &Value) -> String {
     let mut document = document.clone();
     if let Some(root) = document.as_object_mut() {
-        root.remove("x-marshalyard");
+        root.remove(EXTENSION);
     }
     let paths = document.get_mut("paths").and_then(Value::as_object_mut);
     for item in paths.into_iter().flat_map(|paths| paths.values_mut()) {
         for method in METHODS {
             if let Some(operation) = item.get_mut(method).and_then(Value::as_object_mut) {
-                operation.remove("x-marshalyard");
+                operation.remove(EXTENSION);
             }
         }
     }
