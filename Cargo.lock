@@ -653,6 +653,7 @@ dependencies = [
  "hyper-util",
  "jsonschema",
  "regex",
+ "rustix",
  "serde",
  "serde-saphyr",
  "serde_json",

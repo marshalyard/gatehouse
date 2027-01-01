@@ -32,6 +32,9 @@ const AT_ONCE: usize = 4;
 const AT_START: Duration = Duration::from_secs(5);
 /// How long a document that could not be checked is not tried again.
 const PAUSE: Duration = Duration::from_secs(300);
+/// The most memory of the process that checks a document. The largest ones need less than 64 MiB.
+#[cfg(target_os = "linux")]
+const MEMORY: u64 = 256 << 20;
 /// The most bytes of a reason. All of them go to signalbox in one report.
 const REASON: usize = 1000;
 
@@ -581,8 +584,26 @@ async fn elsewhere(checking: &Checking, asked: &Asked) -> Result<Answer, String>
     serde_json::from_slice(&answer).map_err(|_| "the check said nothing".into())
 }
 
+/// Lets this process have only so much memory. Asking for more ends it.
+#[cfg(target_os = "linux")]
+fn limit_memory() -> Result<(), String> {
+    use rustix::process::{setrlimit, Resource, Rlimit};
+    let limit = Rlimit {
+        current: Some(MEMORY),
+        maximum: Some(MEMORY),
+    };
+    setrlimit(Resource::As, limit).map_err(|problem| problem.to_string())
+}
+
+/// Only Linux, where gatehouse is served, keeps to such a limit.
+#[cfg(not(target_os = "linux"))]
+fn limit_memory() -> Result<(), String> {
+    Ok(())
+}
+
 /// What the other process does: reads the document from `input`, and says what is wrong with it.
 pub fn check_api(input: impl io::Read) -> Result<String, String> {
+    limit_memory()?;
     let asked: Asked = serde_json::from_reader(input).map_err(|problem| problem.to_string())?;
     let defaults = crate::config::Defaults::default();
     let name = (asked.tenant.as_str(), asked.name.as_str());

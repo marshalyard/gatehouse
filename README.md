@@ -107,8 +107,8 @@ signalbox:
 ```
 
 - **Each item is taken or refused alone.** What is refused stays as it was, and signalbox is told why.
-- **An API's document is first read by a process of its own,** which gets five seconds and nothing of gatehouse's
-  environment. One that hangs or crashes there is refused, and nobody else waits for it.
+- **An API's document is first read by a process of its own,** which gets five seconds, 256 MiB of memory and nothing
+  of gatehouse's environment. A document that needs more, or crashes it, is refused, and nobody else waits for it.
 - **A route needs a host that its tenant has.** `<label>.<domain>` can only be the tenant's of that name.
 - **Until gatehouse knows what is served,** it answers `503` and `/readyz` says why. Later it starts from the copy in
   `storage`, also without signalbox.

@@ -570,3 +570,52 @@ impl Drop for Running {
         let _ = self.0.wait();
     }
 }
+
+/// More memory than a document needs is refused to what reads it, and so to its tenant.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_check_has_little_memory_and_enough_for_a_large_document() {
+    use std::io::Write;
+    let mut child = std::process::Command::new(PROGRAM)
+        .arg("check-api")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let limits = format!("/proc/{}/limits", child.id());
+    until("it has a limit", || {
+        let limits = std::fs::read_to_string(&limits).unwrap();
+        let line = limits
+            .lines()
+            .find(|line| line.starts_with("Max address space"));
+        line.unwrap().contains(&(256 << 20).to_string())
+    })
+    .await;
+    let operation = |i: usize| {
+        let property =
+            json!({ "type": "string", "pattern": "^[a-z]{1,20}$", "description": "x".repeat(700) });
+        let item = json!({ "get": {
+            "operationId": format!("o{i}"),
+            "x-marshalyard": { "function": "items", "access": "public" },
+            "parameters": [{ "name": "q", "in": "query", "schema": property }],
+        } });
+        (format!("/p{i}"), item)
+    };
+    let paths: serde_json::Map<_, _> = (0..500).map(operation).collect();
+    let document = json!({ "openapi": "3.1.0", "info": {}, "paths": paths }).to_string();
+    assert!(
+        (400 << 10..512 << 10).contains(&document.len()),
+        "{}",
+        document.len()
+    );
+    let spec = json!({ "host": "shop.example", "path": "/api", "spec": document });
+    let asked = json!({ "connected": true, "tenant": "shop", "name": "a", "spec": spec });
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(asked.to_string().as_bytes()).unwrap();
+    drop(input);
+    let answer = child.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&answer.stdout).trim(),
+        r#"{"problem":null}"#
+    );
+}
