@@ -34,7 +34,7 @@ use telegraph::tenant::DEFAULT;
 use telegraph::trace::{Active, Kind, Tracer};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::time::{sleep, sleep_until, Instant, Sleep};
+use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant, Sleep};
 
 use crate::authorizer::{self, Verdict};
 use crate::checker::{self, Checker};
@@ -52,6 +52,8 @@ const MANAGE_CONNECTIONS: usize = 16;
 /// For the whole body of a request, and between two parts of it.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_PAUSE: Duration = Duration::from_secs(10);
+/// How many bodies one client may be sending to one tenant.
+const UPLOADS: u32 = 32;
 const MAX_ANSWER: u64 = 10 << 20;
 /// How long roundhouse is tried again, as when it restarts.
 const REACH: Duration = Duration::from_secs(3);
@@ -86,6 +88,8 @@ pub struct State {
     /// Authorizers that are being asked, counted apart from the requests that they let in.
     asking: Arc<Running>,
     kept: Kept,
+    /// Requests whose body is not there yet. They have no place among those that run.
+    arriving: Arc<Running>,
     held: Held,
 }
 
@@ -157,6 +161,7 @@ impl Server {
                 rates: Rates::default(),
                 asking: Arc::default(),
                 kept: Kept::default(),
+                arriving: Arc::default(),
                 held: Held::default(),
             }),
         })
@@ -421,13 +426,12 @@ async fn on_route(
         preflight,
     } = asked;
     state.metrics.started(&label);
-    let received = Arc::new(Mutex::new(Received::default()));
     let mut record = Record {
         state: state.clone(),
         label: label.clone(),
         status: None,
         started: Instant::now(),
-        received: received.clone(),
+        received: 0,
         sent: 0,
         _places: Vec::new(),
     };
@@ -519,7 +523,7 @@ async fn on_route(
         response.body_mut().record = Some(record);
         return response;
     }
-    let most = config.server.max_request_size as u64;
+    let most = config.server.max_request_size;
     let too_large = || {
         let status = StatusCode::PAYLOAD_TOO_LARGE;
         closing(refuse(status, "too-large", "the body is too large"))
@@ -554,38 +558,47 @@ async fn on_route(
             }
         }
     }
-    let Some(places) = state.running.enter(route, config.server.max_concurrency) else {
-        state.metrics.busy(&label);
-        let mut response = busy("too many requests are running");
-        say(state, &about, trace, &event, &response);
-        response.body_mut().record = Some(record);
-        return response;
-    };
-    record._places = places;
-
-    // A body that has to be checked is read first. It counts as running, so that the slow uploads of
-    // one tenant's clients stay within that tenant's share.
+    // A body is read before the request takes a place at the function. So whoever sends one slowly, or never
+    // the end of it, keeps nobody else from the function.
+    let max = config.server.max_concurrency;
+    let has_body = !body.is_end_stream();
     let mut _room = None;
-    let content = match checker {
-        _ if body.size_hint().lower() > most => Err(too_large()),
-        None => Ok(Content::Streamed(body)),
-        Some(checker) => {
-            let room = _room.insert(state.held.room(&route.tenant));
-            let read = read(config, body, room, received.clone());
-            match read.await {
-                Ok(bytes) => {
-                    let operation = route.operation.as_ref();
-                    fits(operation, &checker, &bytes)
-                        .map(|()| Content::Held(bytes))
-                        .map_err(misfitting)
-                }
-                Err(response) => Err(*response),
+    let content = if body.size_hint().lower() > most as u64 {
+        Err(Box::new(too_large()))
+    } else if !has_body {
+        Ok(Bytes::new())
+    } else if state.running.is_full(&places_of(route, max)) {
+        // It would be refused afterwards.
+        Err(Box::new(too_many(state, &label)))
+    } else {
+        let upload = Upload {
+            tenant: &route.tenant,
+            client: rate::client(client),
+            most,
+            max,
+        };
+        match upload.read(state, body, &mut record.received).await {
+            Ok((bytes, room)) => {
+                _room = Some(room);
+                Ok(bytes)
             }
+            Err(None) => Err(Box::new(too_many(state, &label))),
+            Err(Some(problem)) => Err(Box::new(body_refused(problem))),
         }
     };
+    let content = content.and_then(|bytes| {
+        if let Some(checker) = &checker {
+            fits(route.operation.as_ref(), checker, &bytes)
+                .map_err(|misfit| Box::new(misfitting(misfit)))?;
+        }
+        let places = state.running.enter(places_of(route, max));
+        record._places = places.ok_or_else(|| Box::new(too_many(state, &label)))?;
+        Ok(bytes)
+    });
     let content = match content {
         Ok(content) => content,
-        Err(mut response) => {
+        Err(response) => {
+            let mut response = *response;
             say(state, &about, trace, &event, &response);
             response.body_mut().record = Some(record);
             return response;
@@ -610,13 +623,11 @@ async fn on_route(
     if let Some((authorizer, said)) = said {
         tell(&mut head.headers, route, authorizer, said);
     }
-    let deadline = record.started + route.timeout;
     let sending = Sending {
         state,
         config,
         content,
-        received,
-        deadline,
+        deadline: Instant::now() + route.timeout,
     };
     let mut response = if route.event.is_some() {
         later::encode(&mut head.headers, &["ce-user", "ce-context"]);
@@ -635,50 +646,62 @@ async fn on_route(
     response
 }
 
-/// The body of a request on its way to roundhouse or pointsman.
-enum Content {
-    /// As it comes.
-    Streamed(Incoming),
-    /// Checked, and as the client sent it.
-    Held(Bytes),
-}
-
 fn misfitting((status, word, text): Misfit) -> Response<Reply> {
     let mut response = refuse(status, word, &text);
     response.extensions_mut().insert(Reason(text));
     response
 }
 
-/// The whole body, once there is room for it.
-async fn read(
-    config: &Config,
-    body: Incoming,
-    room: &mut Room,
-    received: Arc<Mutex<Received>>,
-) -> Result<Bytes, Box<Response<Reply>>> {
-    let shared = Arc::new(Mutex::new(body));
-    let mut upload = Upload::new(config, shared, received.clone());
-    let until = Instant::now() + BODY_TIMEOUT;
-    let mut all = Vec::new();
-    while let Some(frame) = upload.frame().await {
-        let Ok(frame) = frame else {
-            let problem = lock(&received).problem.unwrap_or(BodyProblem::Broken);
-            return Err(Box::new(body_refused(problem)));
-        };
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-        if tokio::time::timeout_at(until, room.take(data.len()))
-            .await
-            .is_err()
-        {
-            let status = StatusCode::SERVICE_UNAVAILABLE;
-            let response = refuse(status, "unavailable", "try again later");
-            return Err(Box::new(closing(response)));
+/// The body of a request, before it is there.
+struct Upload<'a> {
+    tenant: &'a str,
+    client: IpAddr,
+    /// Its largest size.
+    most: usize,
+    /// `server.max_concurrency`.
+    max: u32,
+}
+
+impl Upload<'_> {
+    /// The whole body, and the room that it has until the request is done. It fails with no problem of its own
+    /// if too many are under way.
+    async fn read(
+        self,
+        state: &State,
+        mut body: Incoming,
+        received: &mut u64,
+    ) -> Result<(Bytes, Room), Option<BodyProblem>> {
+        let wanted = [
+            (format!("{}/{}", self.tenant, self.client), UPLOADS),
+            (format!("{}/", self.tenant), self.max),
+            (String::new(), self.max.saturating_mul(2)),
+        ];
+        let _places = state.arriving.enter(wanted).ok_or(None)?;
+        // All of it at once. Would each take a little and wait for more, they could wait for each other.
+        let length = body.size_hint().upper();
+        let length = length.and_then(|length| usize::try_from(length).ok());
+        let length = length.unwrap_or(self.most).min(self.most);
+        let room = state.held.room(self.tenant, self.client, length);
+        let room = timeout(BODY_TIMEOUT, room).await;
+        let room = room.map_err(|_| BodyProblem::NoRoom)?;
+        let until = Instant::now() + BODY_TIMEOUT;
+        let mut all = Vec::new();
+        loop {
+            let pause = (Instant::now() + BODY_PAUSE).min(until);
+            let frame = timeout_at(pause, body.frame()).await;
+            let Some(frame) = frame.map_err(|_| BodyProblem::TooSlow)? else {
+                return Ok((all.into(), room));
+            };
+            let Ok(data) = frame.map_err(|_| BodyProblem::Broken)?.into_data() else {
+                continue;
+            };
+            if data.len() > self.most - all.len() {
+                return Err(Some(BodyProblem::TooLarge));
+            }
+            *received += data.len() as u64;
+            all.extend_from_slice(&data);
         }
-        all.extend_from_slice(&data);
     }
-    Ok(all.into())
 }
 
 fn fits(operation: Option<&Arc<Operation>>, checker: &Checker, body: &[u8]) -> Result<(), Misfit> {
@@ -704,6 +727,11 @@ fn body_refused(problem: BodyProblem) -> Response<Reply> {
             StatusCode::REQUEST_TIMEOUT,
             "slow",
             "the body took too long",
+        ),
+        BodyProblem::NoRoom => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "too many bodies are held",
         ),
         BodyProblem::Broken => (
             StatusCode::BAD_REQUEST,
@@ -856,8 +884,7 @@ fn target(url: &Uri, route: &Route, function: &str, uri: &Uri) -> Option<Uri> {
 struct Sending<'a> {
     state: &'a State,
     config: &'a Config,
-    content: Content,
-    received: Arc<Mutex<Received>>,
+    content: Bytes,
     deadline: Instant,
 }
 
@@ -870,24 +897,9 @@ impl Sending<'_> {
         uri: &Uri,
         headers: &HeaderMap,
     ) -> Result<Response<Incoming>, Box<Response<Reply>>> {
-        let (state, config, received) = (self.state, self.config, self.received);
-        let result = match self.content {
-            Content::Streamed(body) => {
-                let shared = Arc::new(Mutex::new(body));
-                let upload = || Upload::new(config, shared.clone(), received.clone());
-                let send = send(state, method, uri, headers, upload);
-                tokio::time::timeout_at(self.deadline, send).await
-            }
-            Content::Held(bytes) => {
-                let again = || Full::new(bytes.clone()).map_err(|never| match never {});
-                let send = send(state, method, uri, headers, again);
-                tokio::time::timeout_at(self.deadline, send).await
-            }
-        };
-        let problem = lock(&received).problem;
-        if let Some(problem) = problem {
-            return Err(Box::new(body_refused(problem)));
-        }
+        let again = || Full::new(self.content.clone()).map_err(|never| match never {});
+        let send = send(self.state, method, uri, headers, again);
+        let result = timeout_at(self.deadline, send).await;
         match result {
             Err(_) => Err(Box::new(took_too_long())),
             Ok(Err(problem)) => {
@@ -948,7 +960,7 @@ async fn hand_over(
     let (parts, body) = response.into_parts();
     // Read to the end, so that the connection can be used again.
     let said = Limited::new(body, 4 << 10).collect();
-    let said = tokio::time::timeout_at(deadline, said).await;
+    let said = timeout_at(deadline, said).await;
     if parts.status == StatusCode::ACCEPTED {
         let body = serde_json::json!({ "id": id }).to_string();
         let mut response = Response::new(Reply::own(Full::new(body.into())));
@@ -1073,7 +1085,10 @@ async fn decide(
     if let Err(wait) = state.rates.take(&budget, None, route.rate.all) {
         return Err(Box::new(too_fast(state, label, wait)));
     }
-    let Some(_places) = state.asking.enter(route, config.server.max_concurrency) else {
+    let Some(_places) = state
+        .asking
+        .enter(places_of(route, config.server.max_concurrency))
+    else {
         state.metrics.busy(label);
         return Err(Box::new(busy("too many requests are being checked")));
     };
@@ -1106,7 +1121,7 @@ async fn decide(
         authorizer::verdict(parts.status, &parts.headers)
     };
     let until = Instant::now() + authorizer.timeout.min(route.timeout);
-    let answered = tokio::time::timeout_at(until, answered).await;
+    let answered = timeout_at(until, answered).await;
     let verdict = answered
         .map_err(|_| failed("it took too long".into()))?
         .map_err(failed)?;
@@ -1129,6 +1144,11 @@ fn no(status: u16, reason: &str) -> Box<Response<Reply>> {
     let mut response = refuse(status, "not-allowed", "not allowed");
     response.extensions_mut().insert(Reason(reason.into()));
     Box::new(response)
+}
+
+fn too_many(state: &State, label: &str) -> Response<Reply> {
+    state.metrics.busy(label);
+    busy("too many requests are running")
 }
 
 fn busy(text: &str) -> Response<Reply> {
@@ -1234,88 +1254,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Default)]
-struct Received {
-    bytes: u64,
-    problem: Option<BodyProblem>,
-}
-
 #[derive(Debug, Clone, Copy)]
 enum BodyProblem {
     TooLarge,
     TooSlow,
+    NoRoom,
     Broken,
-}
-
-/// The client's body on its way to roundhouse, which is passed on and not collected. Shared, so that
-/// it is still there when roundhouse could not be reached and is tried again.
-struct Upload {
-    body: Arc<Mutex<Incoming>>,
-    length: SizeHint,
-    left: u64,
-    received: Arc<Mutex<Received>>,
-    pause: Pin<Box<Sleep>>,
-    whole: Pin<Box<Sleep>>,
-}
-
-impl Upload {
-    fn new(config: &Config, body: Arc<Mutex<Incoming>>, received: Arc<Mutex<Received>>) -> Self {
-        let length = lock(&body).size_hint();
-        Self {
-            body,
-            length,
-            left: config.server.max_request_size as u64,
-            received,
-            pause: Box::pin(sleep(BODY_PAUSE)),
-            whole: Box::pin(sleep(BODY_TIMEOUT)),
-        }
-    }
-
-    fn give_up(&self, problem: BodyProblem) -> Poll<Option<Result<Frame<Bytes>, Problem>>> {
-        lock(&self.received).problem = Some(problem);
-        Poll::Ready(Some(Err("the body of the request failed".into())))
-    }
-}
-
-impl Body for Upload {
-    type Data = Bytes;
-    type Error = Problem;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        task: &mut Task<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Problem>>> {
-        let polled = Pin::new(&mut *lock(&self.body)).poll_frame(task);
-        match polled {
-            Poll::Ready(Some(Ok(frame))) => {
-                let length = frame.data_ref().map_or(0, |data| data.len() as u64);
-                if length > self.left {
-                    return self.give_up(BodyProblem::TooLarge);
-                }
-                self.left -= length;
-                lock(&self.received).bytes += length;
-                self.pause.as_mut().reset(Instant::now() + BODY_PAUSE);
-                Poll::Ready(Some(Ok(frame)))
-            }
-            Poll::Ready(Some(Err(_))) => self.give_up(BodyProblem::Broken),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => {
-                let paused = self.pause.as_mut().poll(task).is_ready();
-                if paused || self.whole.as_mut().poll(task).is_ready() {
-                    return self.give_up(BodyProblem::TooSlow);
-                }
-                Poll::Pending
-            }
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        lock(&self.body).is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.length
-    }
 }
 
 /// How many requests run: of a route, of a tenant, and of all. Kept over reloads.
@@ -1341,22 +1285,10 @@ impl Drop for Place {
 }
 
 impl Running {
-    /// A place for the route, one for its tenant and one among all, or none.
-    fn enter(self: &Arc<Self>, route: &Route, most: u32) -> Option<Vec<Place>> {
-        let wanted = [
-            (
-                format!("{}/{}", route.tenant, route.name),
-                route.concurrency,
-            ),
-            // One tenant's traffic does not stop another's.
-            (route.tenant.clone() + "/", (most / 2).max(1)),
-            (String::new(), most),
-        ];
+    /// A place in each of these, which have room for so many, or none.
+    fn enter(self: &Arc<Self>, wanted: [(String, u32); 3]) -> Option<Vec<Place>> {
         let mut all = lock(&self.0);
-        if wanted
-            .iter()
-            .any(|(of, most)| all.get(of).is_some_and(|count| count >= most))
-        {
+        if is_full(&all, &wanted) {
             return None;
         }
         let places = wanted.into_iter().map(|(of, _)| {
@@ -1368,6 +1300,28 @@ impl Running {
         });
         Some(places.collect())
     }
+
+    fn is_full(&self, wanted: &[(String, u32)]) -> bool {
+        is_full(&lock(&self.0), wanted)
+    }
+}
+
+fn is_full(all: &HashMap<String, u32>, wanted: &[(String, u32)]) -> bool {
+    let mut wanted = wanted.iter();
+    wanted.any(|(of, most)| all.get(of).is_some_and(|count| count >= most))
+}
+
+/// What a request takes a place in: its route, its tenant and all.
+fn places_of(route: &Route, most: u32) -> [(String, u32); 3] {
+    [
+        (
+            format!("{}/{}", route.tenant, route.name),
+            route.concurrency,
+        ),
+        // One tenant's traffic does not stop another's.
+        (format!("{}/", route.tenant), (most / 2).max(1)),
+        (String::new(), most),
+    ]
 }
 
 /// What is counted once a request has ended, and the places that it holds until then.
@@ -1376,7 +1330,7 @@ struct Record {
     label: String,
     status: Option<u16>,
     started: Instant,
-    received: Arc<Mutex<Received>>,
+    received: u64,
     sent: u64,
     _places: Vec<Place>,
 }
@@ -1407,11 +1361,10 @@ impl Reply {
 
 impl Drop for Record {
     fn drop(&mut self) {
-        let received = lock(&self.received).bytes;
         let took = self.started.elapsed();
         self.state
             .metrics
-            .ended(&self.label, self.status, took, received, self.sent);
+            .ended(&self.label, self.status, took, self.received, self.sent);
     }
 }
 

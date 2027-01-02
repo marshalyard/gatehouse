@@ -737,14 +737,14 @@ fn the_schemas_of_a_document_have_a_largest_size() {
 }
 
 #[tokio::test]
-async fn an_upload_that_is_checked_counts_as_running() {
+async fn a_slow_upload_that_is_checked_keeps_nobody_away() {
     let gate = items(", max_concurrency: 2").await;
-    // Half of the two is all that a tenant may have.
+    // One is all that a tenant may have running.
     let mut slow = TcpStream::connect(&gate.address).await.unwrap();
     let head =
         format!("POST /items HTTP/1.1\r\nhost: shop.example\r\n{JSON}content-length: 20\r\n\r\n{{");
     slow.write_all(head.as_bytes()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let got = post(&gate, JSON, r#"{"name":"a","price":1}"#).await;
-    assert_eq!(got.status, 503, "{}", got.body);
+    assert_eq!(got.status, 200, "{}", got.body);
 }

@@ -369,6 +369,96 @@ async fn only_so_many_requests_of_a_route_run_at_once() {
     assert_eq!(get(&gate, "/orders").await.status, 200);
 }
 
+const PROXY: &str = ", behind: ['127.0.0.0/8']";
+
+/// Begins an upload of `length` bytes as this client of a proxy, and sends only the first of them.
+async fn slow_upload(gate: &Gate, client: &str, length: usize) -> TcpStream {
+    let mut stream = TcpStream::connect(&gate.address).await.unwrap();
+    let request = format!(
+        "POST /orders HTTP/1.1\r\nhost: shop.example\r\nx-forwarded-for: {client}\r\n\
+         content-length: {length}\r\n\r\nx"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+async fn upload(gate: &Gate, client: &str, body: &str) -> Got {
+    let from = format!("x-forwarded-for: {client}\r\n");
+    send(
+        &gate.address,
+        "POST",
+        "/orders",
+        "shop.example",
+        &from,
+        body,
+    )
+    .await
+}
+
+/// Any client may ask as often as it likes, so that only the other limits count.
+async fn often() -> Gate {
+    let rest = format!("defaults: {{ rate: {{ per_client: 1000/s, all: 1000/s }} }}{ROUTES}");
+    start_with(PROXY, &rest).await
+}
+
+#[tokio::test]
+async fn slow_uploads_keep_nobody_from_a_function() {
+    let rest = ROUTES.replace("access: public", "access: public, concurrency: 1");
+    let gate = start_with(PROXY, &rest).await;
+    let mut slow = Vec::new();
+    for _ in 0..5 {
+        slow.push(slow_upload(&gate, "192.0.2.1", 2).await);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(get(&gate, "/orders").await.status, 200);
+    assert_eq!(upload(&gate, "192.0.2.1", "{}").await.status, 200);
+    assert_eq!(gate.calls.all().len(), 2);
+
+    // Once the rest is there, it is passed on like any other.
+    slow[0].write_all(b"y").await.unwrap();
+    let mut answer = [0; 12];
+    slow[0].read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 200");
+    assert_eq!(gate.calls.last().body, b"xy");
+}
+
+#[tokio::test]
+async fn one_client_cannot_have_all_uploads() {
+    let gate = often().await;
+    let mut slow = Vec::new();
+    for _ in 0..40 {
+        slow.push(slow_upload(&gate, "192.0.2.1", 2).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = upload(&gate, "192.0.2.1", "{}").await;
+    assert_eq!(
+        (got.status, got.header("gatehouse-refused")),
+        (503, Some("busy"))
+    );
+    assert_eq!(upload(&gate, "192.0.2.2", "{}").await.status, 200);
+    // Without a body there is nothing to wait for.
+    assert_eq!(get(&gate, "/orders").await.status, 200);
+    // What it gives up is free again.
+    drop(slow);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(upload(&gate, "192.0.2.1", "{}").await.status, 200);
+}
+
+#[tokio::test]
+async fn one_client_cannot_have_all_the_room_for_bodies() {
+    let gate = often().await;
+    let whole = 1 << 20;
+    let mut slow = Vec::new();
+    for _ in 0..30 {
+        slow.push(slow_upload(&gate, "192.0.2.1", whole).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let large = "x".repeat(whole);
+    let other = upload(&gate, "192.0.2.2", &large);
+    let other = tokio::time::timeout(Duration::from_secs(5), other).await;
+    assert_eq!(other.expect("it waited for the other's").status, 200);
+}
+
 #[tokio::test]
 async fn one_tenant_cannot_take_more_than_half() {
     let gate = start_with(", max_concurrency: 2", ROUTES).await;

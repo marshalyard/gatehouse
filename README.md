@@ -168,6 +168,19 @@ restart forgets answers earlier, and not a reload for something else. Asking has
 rate and number at once, as large as the route's `rate.all` and `concurrency`, and is counted in
 `gatehouse_authorizer_calls_total`.
 
+## Bodies
+
+A request takes its place among those of its route, its tenant and all (`concurrency`, `server.max_concurrency`) once its
+body is there. So a slow upload keeps nobody from a function, and the route's `timeout` begins after it.
+
+- **Time:** a body may take 30 seconds, with no pause longer than 10.
+- **At once:** one client may be sending 32 to a tenant. All clients of a tenant may be sending `server.max_concurrency`.
+- **Memory:** bodies are held until they are answered, in 4 MiB for each client of a tenant, 16 MiB for each tenant
+  and 64 MiB in all. A body waits until there is room for all of it.
+
+A client is an IPv4 address, or the first 64 bits of an IPv6 one. Behind a proxy that is not in `server.behind`, all clients
+are one.
+
 ## What a client gets
 
 Every answer has `Gatehouse-Trace`, the ID of the request's trace. One that is gatehouse's own, and not the
@@ -184,7 +197,7 @@ function's, has `Gatehouse-Refused` too:
 | 415 | `media-type` | the API's operation does not take a body of this type, or a compressed one; or a CloudEvent was sent to a route with `event` |
 | 502 | `failed` | roundhouse or pointsman refused the request, or the function's answer could not be passed on |
 | 429 | `rate` | too many requests; `Retry-After` says when |
-| 503 | `busy`, `unavailable` | too many requests at once; roundhouse or pointsman cannot be reached; or no permissions were received yet; or the authorizer failed |
+| 503 | `busy`, `unavailable` | too many requests or bodies at once; roundhouse or pointsman cannot be reached; or no permissions were received yet; or the authorizer failed |
 | 504 | `timeout` | the route's `timeout` passed |
 
 ## Operation
