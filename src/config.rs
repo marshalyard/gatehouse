@@ -19,7 +19,10 @@ use telegraph::config::{
     StationmasterFile, Tracing, TracingFile,
 };
 use telegraph::guard::Settings;
+use telegraph::issuer::Issuer;
+use telegraph::outside::Origin;
 
+use crate::jwt::Jwt;
 use crate::openapi::{Document, Operation};
 use crate::{forward, route};
 
@@ -85,6 +88,8 @@ pub struct Server {
     pub max_request_size: usize,
     /// Requests at once, of all routes. One tenant gets half.
     pub max_concurrency: u32,
+    /// Issuers of tokens that may be inside the network, and use `http`.
+    pub allow_internal: Arc<[Origin]>,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +203,8 @@ pub enum Access {
     Stationmaster,
     /// Whom a function of the tenant lets.
     Authorizer(Authorizer),
+    /// Users of an application, by their tokens.
+    Jwt(Jwt),
 }
 
 impl Access {
@@ -207,6 +214,7 @@ impl Access {
             Self::Function => "function".into(),
             Self::Stationmaster => "stationmaster".into(),
             Self::Authorizer(authorizer) => format!("authorizer {}", authorizer.function),
+            Self::Jwt(jwt) => format!("jwt {}", jwt.issuer),
         }
     }
 }
@@ -299,6 +307,8 @@ struct ServerFile {
     behind: Vec<String>,
     max_request_size: Option<String>,
     max_concurrency: Option<u32>,
+    #[serde(default)]
+    allow_internal: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -405,6 +415,16 @@ enum AccessFile {
 #[serde(deny_unknown_fields)]
 struct AccessMap {
     authorizer: Option<AuthorizerFile>,
+    jwt: Option<JwtFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JwtFile {
+    issuer: String,
+    audience: String,
+    scopes: Option<Vec<String>>,
+    require: Option<BTreeMap<String, Vec<Value>>>,
 }
 
 #[derive(Deserialize)]
@@ -473,6 +493,13 @@ pub fn load_over(
     if !(2..=10_000).contains(&max_concurrency) {
         check.fail("server.max_concurrency", "must be from 2 to 10000");
     }
+    let mut allow_internal = Vec::new();
+    for origin in &raw.allow_internal {
+        match origin.parse::<Origin>() {
+            Ok(origin) => allow_internal.push(origin),
+            Err(problem) => check.fail("server.allow_internal", &problem),
+        }
+    }
     let server = Server {
         listen: check.value("server.listen", raw.listen, default(8040), address),
         manage: check.value("server.manage", raw.manage, default(8041), address),
@@ -484,6 +511,7 @@ pub fn load_over(
             |text| size(text).map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
         ),
         max_concurrency,
+        allow_internal: allow_internal.into(),
     };
 
     let url = check.url("roundhouse.url", &file.roundhouse.url);
@@ -514,6 +542,7 @@ pub fn load_over(
     let around = Around {
         stationmaster: connected,
         pointsman: pointsman.is_some(),
+        internal: server.allow_internal.clone(),
     };
     let stationmaster = check.stationmaster(file.stationmaster);
     let told = file.signalbox.is_some();
@@ -580,7 +609,7 @@ pub fn load_over(
             tenant: &tenant,
             hosts: &hosts,
             domain: domain.as_deref(),
-            around,
+            around: &around,
             defaults,
         };
         let mut items = Vec::new();
@@ -649,11 +678,13 @@ pub fn load_over(
     Ok(Loaded { config, problems })
 }
 
-/// The components that a route may need, and whether they are there.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The components that a route may need and whether they are there, and what the operator allows.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Around {
     pub stationmaster: bool,
     pub pointsman: bool,
+    /// As in `Server`.
+    pub internal: Arc<[Origin]>,
 }
 
 impl Around {
@@ -661,6 +692,7 @@ impl Around {
         Self {
             stationmaster: config.stationmaster.is_some(),
             pointsman: config.pointsman.is_some(),
+            internal: config.server.allow_internal.clone(),
         }
     }
 }
@@ -677,7 +709,7 @@ pub enum Kind {
 /// looked at here.
 pub fn read_item(
     defaults: &Defaults,
-    around: Around,
+    around: &Around,
     kind: Kind,
     (tenant, name): (&str, &str),
     spec: &Value,
@@ -800,14 +832,14 @@ fn is_prefix(path: &str) -> bool {
     path.is_empty() || path.starts_with('/') && !path.ends_with('/') && route::is_plain(path)
 }
 
-fn access(check: &mut Check, at: &str, raw: Option<AccessFile>, connected: bool) -> Access {
+fn access(check: &mut Check, at: &str, raw: Option<AccessFile>, around: &Around) -> Access {
     let field = format!("{at}.access");
     let problem = match raw {
         Some(AccessFile::Word(word)) => match word.as_str() {
             "public" => return Access::Public,
             "function" => return Access::Function,
             "stationmaster" => {
-                if !connected {
+                if !around.stationmaster {
                     check.fail(&field, "needs the `stationmaster` section");
                 }
                 return Access::Stationmaster;
@@ -816,13 +848,71 @@ fn access(check: &mut Check, at: &str, raw: Option<AccessFile>, connected: bool)
         },
         Some(AccessFile::Map(AccessMap {
             authorizer: Some(raw),
+            jwt: None,
         })) => return Access::Authorizer(authorizer(check, &field, raw)),
+        Some(AccessFile::Map(AccessMap {
+            authorizer: None,
+            jwt: Some(raw),
+        })) => match jwt(check, &format!("{field}.jwt"), raw, &around.internal) {
+            Some(jwt) => return Access::Jwt(jwt),
+            // It was said why.
+            None => return Access::Stationmaster,
+        },
         Some(AccessFile::Map(_)) => "is not one of these",
         None => "is missing",
     };
-    let choices = "`public`, `function`, `stationmaster` or `{ authorizer: … }`";
+    let choices = "`public`, `function`, `stationmaster`, `{ authorizer: … }` or `{ jwt: … }`";
     check.fail(&field, &format!("{problem}; write {choices}"));
     Access::Stationmaster
+}
+
+fn jwt(check: &mut Check, at: &str, raw: JwtFile, internal: &[Origin]) -> Option<Jwt> {
+    let field = format!("{at}.issuer");
+    let issuer = match raw.issuer.parse::<Issuer>() {
+        Ok(issuer) => Some(issuer),
+        Err(problem) => {
+            check.fail(&field, &problem);
+            None
+        }
+    };
+    let origin = issuer.as_ref().and_then(Issuer::origin);
+    if origin.is_some_and(|origin| !origin.is_https() && !internal.contains(&origin)) {
+        check.fail(&field, "must start with https://");
+    }
+    if raw.audience.is_empty() {
+        check.fail(&format!("{at}.audience"), "is empty");
+    }
+    // As in RFC 6749, which lets them be listed in one text.
+    let is_scope = |scope: &String| {
+        let plain = |b: u8| b.is_ascii_graphic() && !b"\"\\".contains(&b);
+        !scope.is_empty() && scope.bytes().all(plain)
+    };
+    if let Some(scopes) = &raw.scopes {
+        if scopes.is_empty() || !scopes.iter().all(is_scope) {
+            let problem = "must name scopes such as orders.write, or be left out";
+            check.fail(&format!("{at}.scopes"), problem);
+        }
+    }
+    if let Some(require) = &raw.require {
+        let at = format!("{at}.require");
+        if require.is_empty() {
+            check.fail(&at, "must name a claim, or be left out");
+        }
+        for (claim, values) in require {
+            let simple =
+                |value: &Value| value.is_string() || value.is_boolean() || value.is_number();
+            if values.is_empty() || !values.iter().all(simple) {
+                let problem = "must list the values that are right, such as [admins]";
+                check.fail(&format!("{at}.{claim}"), problem);
+            }
+        }
+    }
+    Some(Jwt {
+        issuer: issuer?,
+        audience: raw.audience,
+        scopes: raw.scopes.unwrap_or_default(),
+        require: raw.require.unwrap_or_default(),
+    })
 }
 
 fn authorizer(check: &mut Check, access: &str, raw: AuthorizerFile) -> Authorizer {
@@ -875,7 +965,7 @@ struct Shared<'a> {
     tenant: &'a str,
     hosts: &'a BTreeMap<String, String>,
     domain: Option<&'a str>,
-    around: Around,
+    around: &'a Around,
     defaults: Defaults,
 }
 
@@ -951,7 +1041,7 @@ impl Shared<'_> {
             check.fail(&format!("{at}.event"), "needs the `pointsman` section");
         }
         let event = raw.event.map(|raw| event(check, at, raw));
-        let access = access(check, at, raw.access, self.around.stationmaster);
+        let access = access(check, at, raw.access, self.around);
         let host = raw.host.to_ascii_lowercase();
         if !self.owns(&host) {
             check.fail(&format!("{at}.host"), "is not a host of this tenant");

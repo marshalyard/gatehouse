@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use telegraph::connection::{Apply, Follower, Health, Id, Item, Progress, Usage};
 use telegraph::identity::Identity;
+use telegraph::outside::Origin;
 use telegraph::{info, tenant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -141,7 +142,7 @@ impl Served {
         for held in table.items.values_mut() {
             let name = (held.tenant.as_str(), held.name.as_str());
             // It was read before, and no default makes an item wrong.
-            if let Ok(routes) = read_item(&base.defaults, around, held.kind, name, &held.spec) {
+            if let Ok(routes) = read_item(&base.defaults, &around, held.kind, name, &held.spec) {
                 held.routes = routes;
             }
         }
@@ -271,7 +272,7 @@ impl Told {
         let (mut routes, with) = match kind {
             Kind::Route => {
                 let with = self.reads_with();
-                (read_item(&with.0, with.1, kind, name, &item.spec)?, with)
+                (read_item(&with.0, &with.1, kind, name, &item.spec)?, with)
             }
             Kind::Api => match self.document(item, name).await {
                 Some((read, with)) => (read?, with),
@@ -282,7 +283,7 @@ impl Told {
         // The file may have changed since, and nothing would put the old defaults right later.
         let now = table.reads_with();
         if with != now {
-            routes = read_item(&now.0, now.1, kind, name, &item.spec)?;
+            routes = read_item(&now.0, &now.1, kind, name, &item.spec)?;
         }
         let host = item.spec["host"].as_str().unwrap_or_default();
         let host = host.to_ascii_lowercase();
@@ -339,7 +340,7 @@ impl Told {
     /// What is in an API's document, or `None` while that is checked.
     async fn document(&mut self, item: &Item, name: (&str, &str)) -> Option<(Read, With)> {
         let with = self.reads_with();
-        if let Some(read) = self.checks.ask(item, name, with) {
+        if let Some(read) = self.checks.ask(item, name, with.clone()) {
             return Some(read);
         }
         // What is served is decided only once all is known, so a start waits, but not for long.
@@ -469,7 +470,7 @@ impl Checks {
             match &check.verdict {
                 None => return None,
                 Some((verdict, until)) if until.is_none_or(|until| Instant::now() < until) => {
-                    return Some((verdict.clone(), check.with));
+                    return Some((verdict.clone(), check.with.clone()));
                 }
                 Some(_) => {}
             }
@@ -483,10 +484,12 @@ impl Checks {
         let (checking, tell) = (self.checking.clone(), self.tell.clone());
         let asked = Asked {
             connected: with.1.stationmaster,
+            internal: with.1.internal.iter().map(Origin::to_string).collect(),
             tenant: tenant.into(),
             name: name.into(),
             spec: item.spec.clone(),
         };
+        let reading = with.clone();
         let check = async move {
             let _one = place.acquire().await;
             let _places = places.acquire().await;
@@ -498,7 +501,7 @@ impl Checks {
                 Ok(Answer { problem: None }) => {
                     let read = tokio::task::spawn_blocking(move || {
                         let name = (asked.tenant.as_str(), asked.name.as_str());
-                        read_item(&with.0, with.1, Kind::Api, name, &asked.spec)
+                        read_item(&reading.0, &reading.1, Kind::Api, name, &asked.spec)
                     });
                     let read = read.await;
                     (
@@ -556,6 +559,8 @@ impl Checks {
 #[derive(Serialize, Deserialize)]
 struct Asked {
     connected: bool,
+    /// What the operator allows, as in the config.
+    internal: Vec<String>,
     tenant: String,
     name: String,
     spec: Value,
@@ -624,8 +629,9 @@ pub fn check_api(input: impl io::Read) -> Result<String, String> {
         stationmaster: asked.connected,
         // No operation of an API needs it.
         pointsman: false,
+        internal: asked.internal.iter().flat_map(|one| one.parse()).collect(),
     };
-    let read = read_item(&defaults, around, Kind::Api, name, &asked.spec);
+    let read = read_item(&defaults, &around, Kind::Api, name, &asked.spec);
     let problem = read.err().map(short);
     serde_json::to_string(&Answer { problem }).map_err(|problem| problem.to_string())
 }

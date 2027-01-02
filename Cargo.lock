@@ -2006,7 +2006,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 [[package]]
 name = "telegraph"
 version = "0.0.0"
-source = "git+https://github.com/marshalyard/telegraph?tag=v0.23.0#3bf8003513213b6eb010ee2ca3d6e3fe2694d81c"
+source = "git+https://github.com/marshalyard/telegraph?tag=v0.31.0#55a315e1078533339d431f7c2f81e1961ffcdea6"
 dependencies = [
  "bytes",
  "cedar-policy",
@@ -2024,6 +2024,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

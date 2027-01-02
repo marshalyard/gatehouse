@@ -24,6 +24,7 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
 - **Many routes at once** come from an OpenAPI document: see [below](#from-an-openapi-document).
 - **For a webhook,** a route can take `event` in place of `to`: see [below](#answered-later).
 - **An authorizer** decides instead, with `access: { authorizer: { function: check-session } }`: see below.
+- **Users of an application** are let in by their tokens, with `access: { jwt: { issuer: …, audience: … } }`: see below.
 - **Rates:** by default a client may ask a route 20 times a second, and all together 200 times. A client is an IPv4
   address, or the first 64 bits of an IPv6 one. Behind a proxy that is not in `server.behind`, everyone is one client.
 - **`allow_from`** limits a route to addresses, and **`cors`** says which pages of other addresses may use it;
@@ -168,6 +169,30 @@ restart forgets answers earlier, and not a reload for something else. Asking has
 rate and number at once, as large as the route's `rate.all` and `concurrency`, and is counted in
 `gatehouse_authorizer_calls_total`.
 
+## Users of an application
+
+```yaml
+access:
+  jwt:
+    issuer: https://login.example     # any OpenID Connect provider, exactly as in the token's `iss`
+    audience: shop-api                # has to be in `aud`
+    scopes: [orders.write]            # all of them, in `scope` or `scp`
+    require: { groups: [admins] }     # each claim has one of these values, alone or in a list
+```
+
+The token comes in `Authorization: Bearer`. The function reads its `sub` as `ce-user`, and the issuer as `ce-userissuer`. It
+gets the token too, if it wants to know more.
+
+- **Checked:** the signature (`RS256` from 2048 bits, `ES256` or `EdDSA`), `iss`, `aud`, `exp`, `nbf` and `sub`. Clocks may differ by
+  a minute. The issuer's key decides the algorithm, and nothing in a token says where a key is.
+- **Answers:** `401` without a valid token, `403` if a scope or a claim is missing, `503` if the issuer's keys could not be
+  fetched yet. `WWW-Authenticate` says what is asked for, and the route's log says why.
+- **Keys** are fetched for the first token, and again in the background after ten minutes. A token with an unknown key makes
+  gatehouse look again, at most once a minute. If the issuer is away, known keys go on. Each tenant has its own copy.
+- **A user who signs out** keeps access until the token ends, as gatehouse does not ask the issuer. So tokens should be short.
+- **The issuer has to be on the public internet, with TLS.** An operator can allow others with `server.allow_internal`, such as
+  `['http://login:8080']`. A change of that needs a restart.
+
 ## Bodies
 
 A request takes its place among those of its route, its tenant and all (`concurrency`, `server.max_concurrency`) once its
@@ -189,7 +214,7 @@ function's, has `Gatehouse-Refused` too:
 | Status | `Gatehouse-Refused` | |
 |---|---|---|
 | 400 | `invalid` | not what the API's document says (the text names the parameter or the place in the body, never a value), no single `Host`, or a path that could be read in two ways: `.`, `..`, `//`, `\`, or an encoded slash, letter or digit |
-| 401, 403 | `not-allowed` | no valid token, no policy allows it, the authorizer says no, or not an address in `allow_from` |
+| 401, 403 | `not-allowed` | no valid token, no policy allows it, the authorizer says no, a user's token lacks something, or not an address in `allow_from` |
 | 404 | `no-route` | no such host or path |
 | 405 | `method` | the path's routes take other methods |
 | 408 | `slow` | the body took too long |
@@ -197,7 +222,7 @@ function's, has `Gatehouse-Refused` too:
 | 415 | `media-type` | the API's operation does not take a body of this type, or a compressed one; or a CloudEvent was sent to a route with `event` |
 | 502 | `failed` | roundhouse or pointsman refused the request, or the function's answer could not be passed on |
 | 429 | `rate` | too many requests; `Retry-After` says when |
-| 503 | `busy`, `unavailable` | too many requests or bodies at once; roundhouse or pointsman cannot be reached; or no permissions were received yet; or the authorizer failed |
+| 503 | `busy`, `unavailable` | too many requests or bodies at once; roundhouse or pointsman cannot be reached; no permissions were received yet; the authorizer failed; or an issuer's keys are not known yet |
 | 504 | `timeout` | the route's `timeout` passed |
 
 ## Operation
@@ -213,7 +238,7 @@ function's, has `Gatehouse-Refused` too:
   changes nothing at all, and gatehouse does not start with it.
 - `gatehouse_reloads_total` counts reloads by `result`: `whole`, `partly` or `refused`. The log says what was wrong,
   and `gatehouse check` refuses any mistake.
-- A change of the addresses, `stationmaster`, `signalbox`, `storage`, `logbook` or `tracing` needs a restart.
+- A change of the addresses, `server.allow_internal`, `stationmaster`, `signalbox`, `storage`, `logbook` or `tracing` needs a restart.
 
 ## Development
 

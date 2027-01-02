@@ -8,6 +8,7 @@ mod checker;
 pub mod config;
 mod forward;
 mod held;
+mod jwt;
 mod kept;
 mod later;
 mod metrics;

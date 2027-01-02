@@ -5,6 +5,7 @@ server:
   behind: []                      # proxies whose X-Forwarded-For is believed, such as 172.18.0.0/16
   max_request_size: 1MiB
   max_concurrency: 256            # requests at once; one tenant gets half
+  allow_internal: []              # issuers of users' tokens that are not on the internet, such as http://login:8080
 storage: { path: /var/lib/gatehouse }   # its key and the copy of the policies
 # stationmaster:                  # needed for `access: stationmaster`
 #   url: http://stationmaster:8060
@@ -32,13 +33,19 @@ tenants:
         path: /orders/*           # exact, or ends in /*
         methods: [GET, POST]      # all, if left out
         to: orders-api            # a function of this tenant
-        access: public            # has to be written: public, function, stationmaster or an authorizer
+        access: public            # has to be written: public, function, stationmaster, an authorizer or jwt
         # access:                          # a function of this tenant decides who may call
         #   authorizer:
         #     function: check-session
         #     identity: [authorization]    # a request without one of these gets 401 at once
         #     keep: 30s                    # use an answer again; 0 if left out, at most 5m
         #     timeout: 5s
+        # access:                          # users of an application, by their tokens
+        #   jwt:
+        #     issuer: https://login.example
+        #     audience: shop-api
+        #     scopes: [orders.write]       # all of them
+        #     require: { groups: [admins] }
         # allow_from: [203.0.113.0/24]     # only these addresses, on top of `access`
         # rate: { per_client: 5/s }
         # cors:                            # which pages of other addresses may use it

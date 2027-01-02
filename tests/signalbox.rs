@@ -15,7 +15,7 @@ use gatehouse::server::Server;
 use gatehouse::signalbox::{follow, Checking, Served};
 use serde_json::{json, Value};
 use telegraph::connection::Times;
-use telegraph::testing::{Followed, Stationmaster};
+use telegraph::testing::{Followed, Provider, Stationmaster};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -29,6 +29,8 @@ struct Yard {
     checking: Checking,
     /// Lines of the config besides those that are needed.
     rest: String,
+    /// The same of `server`.
+    server: String,
     running: Option<(Gate, Served, JoinHandle<()>)>,
 }
 
@@ -48,6 +50,7 @@ impl Yard {
                 time: Duration::from_secs(20),
             },
             rest: String::new(),
+            server: String::new(),
             running: None,
         }
     }
@@ -66,11 +69,12 @@ impl Yard {
 
     fn text(&self, url: &str) -> String {
         format!(
-            "server: {{ listen: '127.0.0.1:0', manage: '127.0.0.1:0' }}\n\
+            "server: {{ listen: '127.0.0.1:0', manage: '127.0.0.1:0'{} }}\n\
              roundhouse: {{ url: '{url}' }}\n\
              storage: {{ path: '{}' }}\n\
              stationmaster: {{ url: 'http://{}', public_key: '{}' }}\n\
              signalbox: {{ url: 'http://{}', public_key: '{}' }}\n{}",
+            self.server,
             self.folder.path().join("data").display(),
             self.stationmaster.address,
             self.stationmaster.identity.key.public(),
@@ -252,6 +256,42 @@ async fn a_route_that_is_answered_later_needs_pointsman() {
     world.route("shop", "hook", spec).await;
     // It is there, and takes only POST.
     world.becomes("shop.example", "/hook", 405).await;
+}
+
+#[tokio::test]
+async fn users_of_an_application() {
+    let mut yard = Yard::stopped().await;
+    let provider = Provider::new(yard.folder.path()).await;
+    yard.server = format!(", allow_internal: ['{}']", provider.origin());
+    yard.start().await;
+    yard.host("shop.example", "shop").await;
+    let access = |issuer: &str| json!({ "jwt": { "issuer": issuer, "audience": "shop" } });
+    let inside = access(provider.issuer.as_str());
+    let mut route = open("shop.example", "/orders");
+    route["access"] = inside.clone();
+    yard.route("shop", "orders", route.clone()).await;
+    // Another process reads its document, and has to know what is allowed too.
+    let mut items = api("shop.example", "/items");
+    let document = items["spec"].as_str().unwrap();
+    items["spec"] = document.replace("\"public\"", &inside.to_string()).into();
+    yard.api("shop", "items", items).await;
+    assert_eq!(yard.done().await, "");
+    yard.becomes("shop.example", "/api/items", 401).await;
+    yard.becomes("shop.example", "/orders", 401).await;
+    let token = provider.token(json!({ "sub": "anna", "aud": "shop" }));
+    let token = format!("authorization: Bearer {token}\r\n");
+    let address = &yard.gate().address;
+    for path in ["/orders", "/api/items"] {
+        let got = send(address, "GET", path, "shop.example", &token, "").await;
+        assert_eq!(got.status, 200, "{path}");
+        assert_eq!(yard.gate().calls.last().header("ce-user"), Some("anna"));
+    }
+
+    // Anything else has to have TLS.
+    route["access"] = access("http://10.0.0.1");
+    yard.route("shop", "orders", route).await;
+    let refused = yard.done().await;
+    assert!(refused.contains("must start with https://"), "{refused}");
 }
 
 #[tokio::test]
@@ -656,7 +696,8 @@ async fn the_check_has_little_memory_and_enough_for_a_large_document() {
         document.len()
     );
     let spec = json!({ "host": "shop.example", "path": "/api", "spec": document });
-    let asked = json!({ "connected": true, "tenant": "shop", "name": "a", "spec": spec });
+    let asked =
+        json!({ "connected": true, "internal": [], "tenant": "shop", "name": "a", "spec": spec });
     let mut input = child.stdin.take().unwrap();
     input.write_all(asked.to_string().as_bytes()).unwrap();
     drop(input);

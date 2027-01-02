@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use http::header::{
     ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN,
-    RETRY_AFTER,
+    RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -27,6 +27,7 @@ use telegraph::connection::Times;
 use telegraph::deletion::Deletions;
 use telegraph::guard::{component, Guard};
 use telegraph::identity::{self, Identity, Name, SHORT};
+use telegraph::issuer::Refused;
 use telegraph::live::Live;
 use telegraph::log;
 use telegraph::server::{answer, operate, serve, Peer};
@@ -40,6 +41,7 @@ use crate::authorizer::{self, Verdict};
 use crate::checker::{self, Checker};
 use crate::config::{Access, Authorizer, Config, Network, Own, Route};
 use crate::held::{Held, Room};
+use crate::jwt::{self, Issuers, Jwt};
 use crate::kept::Kept;
 use crate::metrics::Metrics;
 pub use crate::metrics::Reload;
@@ -88,6 +90,7 @@ pub struct State {
     /// Authorizers that are being asked, counted apart from the requests that they let in.
     asking: Arc<Running>,
     kept: Kept,
+    issuers: Issuers,
     /// Requests whose body is not there yet. They have no place among those that run.
     arriving: Arc<Running>,
     held: Held,
@@ -96,6 +99,7 @@ pub struct State {
 impl State {
     /// Serves `config` from now on. A change of an address or of tracing needs a restart.
     pub fn reload(&self, config: Config) {
+        self.issuers.keep(&config);
         self.config.replace(config);
         self.known.store(true, Ordering::Release);
     }
@@ -131,6 +135,7 @@ impl Server {
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .build(connector);
+        let issuers = Issuers::new(&config.server.allow_internal)?;
         let deletions = Deletions::default();
         let guard = match &config.stationmaster {
             Some(settings) => {
@@ -161,6 +166,7 @@ impl Server {
                 rates: Rates::default(),
                 asking: Arc::default(),
                 kept: Kept::default(),
+                issuers,
                 arriving: Arc::default(),
                 held: Held::default(),
             }),
@@ -482,17 +488,26 @@ async fn on_route(
             // Before it sees the request: nobody's token of ours may reach a function.
             identity::take(&mut head.headers, false);
             let asked = decide(state, config, authorizer, &event_of, &label, &head);
-            match asked.await {
-                Ok(said) => Some((authorizer, said)),
-                Err(response) => {
-                    let mut response = *response;
-                    say(state, &about, trace, &event, &response);
-                    response.body_mut().record = Some(record);
-                    return response;
-                }
-            }
+            let function = &authorizer.function;
+            let by = format!("gatehouse:{}:authorizer/{function}", route.tenant);
+            asked.await.map(|said| Some((by, said)))
         }
-        _ => None,
+        Access::Jwt(jwt) => {
+            let most = config.server.max_concurrency;
+            let user = user_of(state, route, most, jwt, &label, &head.headers);
+            let by = jwt.issuer.to_string();
+            user.await.map(|said| Some((by, said)))
+        }
+        _ => Ok(None),
+    };
+    let said = match said {
+        Ok(said) => said,
+        Err(response) => {
+            let mut response = *response;
+            say(state, &about, trace, &event, &response);
+            response.body_mut().record = Some(record);
+            return response;
+        }
     };
     // After that, so that strangers cannot use up what a route has for those who may call.
     if let Err(wait) = state.rates.take(&label, None, route.rate.all) {
@@ -620,8 +635,8 @@ async fn on_route(
             head.headers.insert("ce-caller", value);
         }
     }
-    if let Some((authorizer, said)) = said {
-        tell(&mut head.headers, route, authorizer, said);
+    if let Some((by, said)) = said {
+        tell(&mut head.headers, &by, said);
     }
     let sending = Sending {
         state,
@@ -856,6 +871,7 @@ fn say(state: &State, about: &str, trace: &str, event: &str, response: &Response
         call: None,
         trace: Some(trace),
         event: Some(event),
+        instance: None,
     };
     line.write(&text);
 }
@@ -1131,6 +1147,71 @@ async fn decide(
     allowed(verdict)
 }
 
+/// Which user of an application a request is from, or the answer that refuses it.
+async fn user_of(
+    state: &State,
+    route: &Route,
+    most: u32,
+    jwt: &Jwt,
+    label: &str,
+    headers: &HeaderMap,
+) -> Result<Verdict, Box<Response<Reply>>> {
+    // What a client asks for with `Connection` goes no further, and the function would not see it.
+    let mut passed_on = headers.clone();
+    forward::request(&mut passed_on);
+    let Some(token) = jwt::bearer(&passed_on) else {
+        return Err(unproven(401, "no token", "Bearer"));
+    };
+    let issuer = state.issuers.of(&route.tenant, &jwt.issuer);
+    let mut checked = issuer.check_known(token, &jwt.audience);
+    if matches!(checked, Err(Refused::UnknownKey | Refused::Unavailable(_))) {
+        // Only who has to wait for the issuer takes a place, and never one that a known key needs.
+        let Some(_places) = state.asking.enter(places_of(route, most)) else {
+            state.metrics.busy(label);
+            return Err(Box::new(busy("too many requests are being checked")));
+        };
+        checked = issuer.check(token, &jwt.audience).await;
+    }
+    let invalid = |reason: &str| unproven(401, reason, "Bearer error=\"invalid_token\"");
+    let claims = match checked {
+        Ok(claims) => claims,
+        Err(problem @ Refused::Unavailable(_)) => {
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            let mut response = refuse(status, "unavailable", "try again later");
+            response
+                .extensions_mut()
+                .insert(Reason(format!("the token cannot be checked: {problem}")));
+            return Err(Box::new(response));
+        }
+        Err(problem) => return Err(invalid(&format!("the token was refused: {problem}"))),
+    };
+    let Some(user) = jwt::user(&claims) else {
+        return Err(invalid(
+            "the name of the token's user does not fit into a header",
+        ));
+    };
+    if let Some(missing) = jwt.misses(&claims) {
+        let mut asks = "Bearer error=\"insufficient_scope\"".to_string();
+        if !jwt.scopes.is_empty() {
+            asks = format!("{asks}, scope=\"{}\"", jwt.scopes.join(" "));
+        }
+        return Err(unproven(403, &format!("the token is {missing}"), &asks));
+    }
+    Ok(Verdict::Allowed {
+        user: Some(user),
+        context: None,
+    })
+}
+
+/// A refusal that says what kind of token is asked for.
+fn unproven(status: u16, reason: &str, asks: &str) -> Box<Response<Reply>> {
+    let mut response = no(status, reason);
+    if let Ok(asks) = HeaderValue::from_str(asks) {
+        response.headers_mut().insert(WWW_AUTHENTICATE, asks);
+    }
+    response
+}
+
 fn allowed(verdict: Verdict) -> Result<Verdict, Box<Response<Reply>>> {
     match verdict {
         Verdict::Refused(status) => Err(no(status, "the authorizer said no")),
@@ -1158,15 +1239,13 @@ fn busy(text: &str) -> Response<Reply> {
     response
 }
 
-/// Tells a function who its authorizer says calls it.
-fn tell(headers: &mut HeaderMap, route: &Route, authorizer: &Authorizer, said: Verdict) {
+/// Tells a function who calls it, and who says so.
+fn tell(headers: &mut HeaderMap, by: &str, said: Verdict) {
     let Verdict::Allowed { user, context } = said else {
         return;
     };
     if let Some(user) = user {
-        let (tenant, function) = (&route.tenant, &authorizer.function);
-        let issuer = format!("gatehouse:{tenant}:authorizer/{function}");
-        if let Ok(issuer) = HeaderValue::from_str(&issuer) {
+        if let Ok(issuer) = HeaderValue::from_str(by) {
             headers.insert("ce-userissuer", issuer);
             headers.insert("ce-user", user);
         }

@@ -232,3 +232,65 @@ fn authorizers_that_are_refused() {
         assert!(problems.contains(expected), "{access}: {problems}");
     }
 }
+
+const JWT: &str = "issuer: 'https://login.example', audience: shop-api";
+
+#[test]
+fn tokens_of_users() {
+    let text = format!(
+        "{{ jwt: {{ {JWT}, scopes: [orders.write], require: {{ groups: [admins], level: [2, true] }} }} }}"
+    );
+    let config = authorized(&text).unwrap();
+    let config::Access::Jwt(jwt) = &config.routes[0].access else {
+        panic!("{:?}", config.routes[0].access)
+    };
+    assert_eq!(jwt.issuer.as_str(), "https://login.example");
+    assert_eq!(
+        (jwt.audience.as_str(), &jwt.scopes[..]),
+        ("shop-api", &["orders.write".to_string()][..])
+    );
+    assert_eq!(jwt.require["groups"], ["admins"]);
+    assert_eq!(config.routes[0].access.name(), "jwt https://login.example");
+}
+
+#[test]
+fn rules_for_tokens_that_are_refused() {
+    for (wrong, names) in [
+        ("audience: shop-api".to_string(), "issuer"),
+        ("issuer: 'https://login.example'".into(), "audience"),
+        ("issuer: login.example, audience: a".into(), "jwt.issuer"),
+        // Whoever is in between could give other keys.
+        (
+            "issuer: 'http://login.example', audience: a".into(),
+            "https",
+        ),
+        (
+            "issuer: 'https://login.example', audience: ''".into(),
+            "jwt.audience",
+        ),
+        (format!("{JWT}, scopes: []"), "jwt.scopes"),
+        (format!("{JWT}, scopes: ['a b']"), "jwt.scopes"),
+        (format!("{JWT}, scopes: ['a\"']"), "jwt.scopes"),
+        (format!("{JWT}, require: {{}}"), "jwt.require"),
+        (
+            format!("{JWT}, require: {{ groups: [] }}"),
+            "jwt.require.groups",
+        ),
+        (
+            format!("{JWT}, require: {{ groups: [[a]] }}"),
+            "jwt.require.groups",
+        ),
+        (
+            format!("{JWT}, require: {{ groups: [null] }}"),
+            "jwt.require.groups",
+        ),
+        (format!("{JWT}, scope: [a]"), "scope"),
+    ] {
+        let problem = authorized(&format!("{{ jwt: {{ {wrong} }} }}")).unwrap_err();
+        let problem = problem.to_string();
+        assert!(problem.contains(names), "{wrong}: {problem}");
+    }
+    let both = format!("{{ jwt: {{ {JWT} }}, authorizer: {{ function: check }} }}");
+    let problem = authorized(&both).unwrap_err().to_string();
+    assert!(problem.contains("one of these"), "{problem}");
+}
