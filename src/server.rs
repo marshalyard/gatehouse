@@ -45,7 +45,7 @@ use crate::metrics::Metrics;
 pub use crate::metrics::Reload;
 use crate::openapi::{Misfit, Operation};
 use crate::rate::{self, Rates};
-use crate::{browser, forward, route};
+use crate::{browser, forward, later, route};
 
 const CONNECTIONS: usize = 1024;
 const MANAGE_CONNECTIONS: usize = 16;
@@ -538,6 +538,22 @@ async fn on_route(
             }
         }
     }
+    let mut event_id = event.clone();
+    let mut handed = None;
+    if let Some(to) = &route.event {
+        match later::read(to, route, &head) {
+            Ok(said) => {
+                event_id = said.id.unwrap_or(event_id);
+                handed = Some(said.headers);
+            }
+            Err(misfit) => {
+                let mut response = misfitting(misfit);
+                say(state, &about, trace, &event, &response);
+                response.body_mut().record = Some(record);
+                return response;
+            }
+        }
+    }
     let Some(places) = state.running.enter(route, config.server.max_concurrency) else {
         state.metrics.busy(&label);
         let mut response = busy("too many requests are running");
@@ -575,7 +591,17 @@ async fn on_route(
             return response;
         }
     };
-    event_of.add(&mut head.headers, &event, "http.request");
+    if let (Some(to), Some(said)) = (&route.event, handed) {
+        // Only what is made here goes on, and what the route keeps.
+        head.headers = HeaderMap::new();
+        event_of.add(&mut head.headers, &event, &to.kind);
+        if let Some(id) = later::encoded(event_id.as_bytes()) {
+            head.headers.insert("ce-id", id);
+        }
+        head.headers.extend(said);
+    } else {
+        event_of.add(&mut head.headers, &event, "http.request");
+    }
     if let Some(caller) = &caller {
         if let Ok(value) = HeaderValue::from_str(caller.as_str()) {
             head.headers.insert("ce-caller", value);
@@ -584,9 +610,24 @@ async fn on_route(
     if let Some((authorizer, said)) = said {
         tell(&mut head.headers, route, authorizer, said);
     }
-    sign(state, config, &about, &mut head.headers);
     let deadline = record.started + route.timeout;
-    let mut response = call(state, config, route, head, content, received, deadline).await;
+    let sending = Sending {
+        state,
+        config,
+        content,
+        received,
+        deadline,
+    };
+    let mut response = if route.event.is_some() {
+        later::encode(&mut head.headers, &["ce-user", "ce-context"]);
+        if let Some((name, value)) = signed(state, &about, "pointsman") {
+            head.headers.insert(name, value);
+        }
+        hand_over(sending, route, &head.headers, &event_id).await
+    } else {
+        sign(state, config, &about, &mut head.headers);
+        call(sending, route, head).await
+    };
     if response.headers().contains_key(REFUSED) {
         say(state, &about, trace, &event, &response);
     }
@@ -594,7 +635,7 @@ async fn on_route(
     response
 }
 
-/// The body of a request on its way to roundhouse.
+/// The body of a request on its way to roundhouse or pointsman.
 enum Content {
     /// As it comes.
     Streamed(Incoming),
@@ -758,11 +799,11 @@ fn turned_away(refusal: telegraph::server::Reply) -> Box<Response<Reply>> {
     Box::new(response)
 }
 
-/// The token with which roundhouse is called in the name of the route.
-fn signed(state: &State, about: &str) -> Option<(HeaderName, HeaderValue)> {
+/// The token with which another component is called in the name of the route.
+fn signed(state: &State, about: &str, to: &str) -> Option<(HeaderName, HeaderValue)> {
     let identity = state.guard.as_ref()?.identity();
     let route = about.parse::<Name>().ok()?;
-    let token = identity.token(&route, &[&component("roundhouse").ok()?], SHORT);
+    let token = identity.token(&route, &[&component(to).ok()?], SHORT);
     let value = HeaderValue::from_str(&token).ok()?;
     Some((identity::HEADER, value))
 }
@@ -811,61 +852,138 @@ fn target(url: &Uri, route: &Route, function: &str, uri: &Uri) -> Option<Uri> {
     Uri::from_parts(parts).ok()
 }
 
-async fn call(
-    state: &State,
-    config: &Config,
-    route: &Route,
-    head: http::request::Parts,
+/// A request that is ready to go on.
+struct Sending<'a> {
+    state: &'a State,
+    config: &'a Config,
     content: Content,
     received: Arc<Mutex<Received>>,
     deadline: Instant,
+}
+
+impl Sending<'_> {
+    /// What `to`, a component, answers, or what the client gets in place of that.
+    async fn send(
+        self,
+        to: &str,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Result<Response<Incoming>, Box<Response<Reply>>> {
+        let (state, config, received) = (self.state, self.config, self.received);
+        let result = match self.content {
+            Content::Streamed(body) => {
+                let shared = Arc::new(Mutex::new(body));
+                let upload = || Upload::new(config, shared.clone(), received.clone());
+                let send = send(state, method, uri, headers, upload);
+                tokio::time::timeout_at(self.deadline, send).await
+            }
+            Content::Held(bytes) => {
+                let again = || Full::new(bytes.clone()).map_err(|never| match never {});
+                let send = send(state, method, uri, headers, again);
+                tokio::time::timeout_at(self.deadline, send).await
+            }
+        };
+        let problem = lock(&received).problem;
+        if let Some(problem) = problem {
+            return Err(Box::new(body_refused(problem)));
+        }
+        match result {
+            Err(_) => Err(Box::new(took_too_long())),
+            Ok(Err(problem)) => {
+                let text = telegraph::client::describe(&problem);
+                let (mut response, reason) = if problem.is_connect() {
+                    let status = StatusCode::SERVICE_UNAVAILABLE;
+                    let response = refuse(status, "unavailable", "try again later");
+                    (response, format!("cannot reach {to}: {text}"))
+                } else {
+                    (failed(), format!("{to}: {text}"))
+                };
+                response.extensions_mut().insert(Reason(reason));
+                Err(Box::new(response))
+            }
+            Ok(Ok(response)) => Ok(response),
+        }
+    }
+}
+
+fn failed() -> Response<Reply> {
+    refuse(StatusCode::BAD_GATEWAY, "failed", "the request failed")
+}
+
+fn took_too_long() -> Response<Reply> {
+    let status = StatusCode::GATEWAY_TIMEOUT;
+    refuse(status, "timeout", "the request took too long")
+}
+
+/// Where pointsman takes the events of a tenant.
+fn events_of(url: &Uri, tenant: &str) -> Option<Uri> {
+    let base = url.path().trim_end_matches('/');
+    let path = match tenant {
+        DEFAULT => format!("{base}/events"),
+        tenant => format!("{base}/tenants/{tenant}/events"),
+    };
+    let mut parts = url.clone().into_parts();
+    parts.path_and_query = Some(path.parse().ok()?);
+    Uri::from_parts(parts).ok()
+}
+
+/// Gives the request to pointsman, and answers once it is stored there.
+async fn hand_over(
+    sending: Sending<'_>,
+    route: &Route,
+    headers: &HeaderMap,
+    id: &str,
 ) -> Response<Reply> {
-    let failed = || refuse(StatusCode::BAD_GATEWAY, "failed", "the request failed");
-    let Some(uri) = target(&config.roundhouse.url, route, &route.to, &head.uri) else {
+    let deadline = sending.deadline;
+    let url = sending.config.pointsman.as_ref();
+    let Some(uri) = url.and_then(|url| events_of(url, &route.tenant)) else {
         return failed();
     };
-    let result = match content {
-        Content::Streamed(body) => {
-            let shared = Arc::new(Mutex::new(body));
-            let upload = || Upload::new(config, shared.clone(), received.clone());
-            let send = send(state, &head.method, &uri, &head.headers, upload);
-            tokio::time::timeout_at(deadline, send).await
-        }
-        Content::Held(bytes) => {
-            let again = || Full::new(bytes.clone()).map_err(|never| match never {});
-            let send = send(state, &head.method, &uri, &head.headers, again);
-            tokio::time::timeout_at(deadline, send).await
-        }
+    let sent = sending.send("pointsman", &Method::POST, &uri, headers);
+    let response = match sent.await {
+        Ok(response) => response,
+        Err(response) => return *response,
     };
-    let problem = lock(&received).problem;
-    if let Some(problem) = problem {
-        return body_refused(problem);
+    let (parts, body) = response.into_parts();
+    // Read to the end, so that the connection can be used again.
+    let said = Limited::new(body, 4 << 10).collect();
+    let said = tokio::time::timeout_at(deadline, said).await;
+    if parts.status == StatusCode::ACCEPTED {
+        let body = serde_json::json!({ "id": id }).to_string();
+        let mut response = Response::new(Reply::own(Full::new(body.into())));
+        *response.status_mut() = StatusCode::ACCEPTED;
+        let json = HeaderValue::from_static("application/json");
+        response.headers_mut().insert(CONTENT_TYPE, json);
+        return response;
     }
-    let response = match result {
-        Err(_) => {
-            return refuse(
-                StatusCode::GATEWAY_TIMEOUT,
-                "timeout",
-                "the request took too long",
-            );
-        }
-        Ok(Err(problem)) => {
-            let text = telegraph::client::describe(&problem);
-            let (mut response, reason) = if problem.is_connect() {
-                let status = StatusCode::SERVICE_UNAVAILABLE;
-                let response = refuse(status, "unavailable", "try again later");
-                (response, format!("cannot reach roundhouse: {text}"))
-            } else {
-                (failed(), format!("roundhouse: {text}"))
-            };
-            response.extensions_mut().insert(Reason(reason));
-            return response;
-        }
-        Ok(Ok(response)) => response,
+    let said = said.ok().and_then(Result::ok);
+    let said = said.map(|said| said.to_bytes()).unwrap_or_default();
+    let said: String = String::from_utf8_lossy(&said).chars().take(200).collect();
+    let status = parts.status.as_u16();
+    let mut refusal = match parts.status {
+        StatusCode::SERVICE_UNAVAILABLE => refuse(parts.status, "unavailable", "try again later"),
+        status => refused_elsewhere(status),
+    };
+    let reason = format!("pointsman refused with {status}: {}", said.trim());
+    refusal.extensions_mut().insert(Reason(reason));
+    refusal
+}
+
+async fn call(sending: Sending<'_>, route: &Route, head: http::request::Parts) -> Response<Reply> {
+    let (state, deadline) = (sending.state, sending.deadline);
+    let url = &sending.config.roundhouse.url;
+    let Some(uri) = target(url, route, &route.to, &head.uri) else {
+        return failed();
+    };
+    let sent = sending.send("roundhouse", &head.method, &uri, &head.headers);
+    let response = match sent.await {
+        Ok(response) => response,
+        Err(response) => return *response,
     };
     if let Some(word) = response.headers().get(ROUNDHOUSE_REFUSED) {
         let (status, word) = (response.status(), word.to_str().unwrap_or_default());
-        let mut refusal = refused_by_roundhouse(status);
+        let mut refusal = refused_elsewhere(status);
         let reason = format!("roundhouse refused with {}: {word}", status.as_u16());
         refusal.extensions_mut().insert(Reason(reason));
         return refusal;
@@ -891,7 +1009,7 @@ async fn call(
     Response::from_parts(parts, reply)
 }
 
-/// Sends a request to roundhouse, and again while it cannot be reached.
+/// Sends a request to a component, and again while it cannot be reached.
 async fn send<B>(
     state: &State,
     method: &Method,
@@ -1086,7 +1204,7 @@ fn proto_of(headers: &HeaderMap, trusted: bool) -> &'static str {
 
 /// What lets roundhouse take the call.
 fn sign(state: &State, config: &Config, about: &str, headers: &mut HeaderMap) {
-    if let Some((name, value)) = signed(state, about) {
+    if let Some((name, value)) = signed(state, about, "roundhouse") {
         headers.insert(name, value);
     }
     let token = config.roundhouse.token.as_ref();
@@ -1095,8 +1213,8 @@ fn sign(state: &State, config: &Config, about: &str, headers: &mut HeaderMap) {
     }
 }
 
-/// roundhouse's own answers are about what is between it and us, so the client gets ours.
-fn refused_by_roundhouse(status: StatusCode) -> Response<Reply> {
+/// A component's own answers are about what is between it and us, so the client gets ours.
+fn refused_elsewhere(status: StatusCode) -> Response<Reply> {
     match status {
         StatusCode::TOO_MANY_REQUESTS => {
             let status = StatusCode::SERVICE_UNAVAILABLE;
@@ -1106,8 +1224,8 @@ fn refused_by_roundhouse(status: StatusCode) -> Response<Reply> {
             response
         }
         StatusCode::PAYLOAD_TOO_LARGE => refuse(status, "too-large", "the body is too large"),
-        StatusCode::GATEWAY_TIMEOUT => refuse(status, "timeout", "the request took too long"),
-        _ => refuse(StatusCode::BAD_GATEWAY, "failed", "the request failed"),
+        StatusCode::GATEWAY_TIMEOUT => took_too_long(),
+        _ => failed(),
     }
 }
 

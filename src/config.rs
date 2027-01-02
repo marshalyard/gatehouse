@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Method, Uri};
+use http::{HeaderName, Method, Uri};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
@@ -27,6 +27,8 @@ use crate::{forward, route};
 pub struct Config {
     pub server: Server,
     pub roundhouse: Roundhouse,
+    /// Who keeps what is answered later. Without it, no route can do that.
+    pub pointsman: Option<Uri>,
     pub routes: Vec<Route>,
     /// What documents of APIs only describe, for `check`.
     pub notes: Vec<String>,
@@ -107,6 +109,8 @@ pub struct Route {
     pub methods: Option<Vec<Method>>,
     /// A function of this tenant.
     pub to: String,
+    /// If there is one, pointsman gets the request as this event, and `to` is empty.
+    pub event: Option<Event>,
     pub access: Access,
     /// The only addresses that may call. Any, if empty.
     pub allow_from: Vec<Network>,
@@ -118,6 +122,14 @@ pub struct Route {
     pub operation: Option<Arc<Operation>>,
     /// If there is one, no function is called, and `to` is empty.
     pub own: Option<Own>,
+}
+
+/// What a request becomes that is answered later.
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub kind: String,
+    /// Headers of the client, each with the header that says its attribute, such as `ce-signature`.
+    pub keep_headers: Vec<(HeaderName, HeaderName)>,
 }
 
 /// What gatehouse answers itself.
@@ -254,6 +266,7 @@ struct File {
     #[serde(default)]
     server: ServerFile,
     roundhouse: RoundhouseFile,
+    pointsman: Option<PointsmanFile>,
     #[serde(default)]
     defaults: DefaultsFile,
     /// With it, each tenant has `<tenant>.<domain>` too.
@@ -293,6 +306,12 @@ struct ServerFile {
 struct RoundhouseFile {
     url: String,
     token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointsmanFile {
+    url: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -354,7 +373,9 @@ struct RouteFile {
     host: String,
     path: String,
     methods: Option<Vec<String>>,
-    to: String,
+    to: Option<String>,
+    /// In place of `to`: pointsman gets the request, and the client its answer at once.
+    event: Option<EventFile>,
     /// Has to be written: a forgotten line must not make something public.
     access: Option<AccessFile>,
     timeout: Option<String>,
@@ -362,6 +383,16 @@ struct RouteFile {
     allow_from: Option<Vec<String>>,
     rate: Option<RateFile>,
     cors: Option<CorsFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventFile {
+    #[serde(rename = "type")]
+    kind: String,
+    /// Each with the name of its attribute.
+    #[serde(default)]
+    keep_headers: BTreeMap<String, String>,
 }
 
 /// `access` is a word, or a map that says more.
@@ -471,7 +502,19 @@ pub fn load_over(
         check.fail("roundhouse.token", "cannot be sent in a header");
     }
 
+    let pointsman = file.pointsman.and_then(|raw| {
+        let url = check.url("pointsman.url", &raw.url)?;
+        if url.scheme_str() != Some("http") {
+            check.fail("pointsman.url", "must start with http:// for now");
+        }
+        Some(url)
+    });
+
     let connected = file.stationmaster.is_some();
+    let around = Around {
+        stationmaster: connected,
+        pointsman: pointsman.is_some(),
+    };
     let stationmaster = check.stationmaster(file.stationmaster);
     let told = file.signalbox.is_some();
     let signalbox = check.signalbox(file.signalbox, connected);
@@ -537,7 +580,7 @@ pub fn load_over(
             tenant: &tenant,
             hosts: &hosts,
             domain: domain.as_deref(),
-            connected,
+            around,
             defaults,
         };
         let mut items = Vec::new();
@@ -583,6 +626,7 @@ pub fn load_over(
     let config = url.map(|url| Config {
         server,
         roundhouse: Roundhouse { url, token },
+        pointsman,
         routes,
         notes,
         tracing,
@@ -605,6 +649,22 @@ pub fn load_over(
     Ok(Loaded { config, problems })
 }
 
+/// The components that a route may need, and whether they are there.
+#[derive(Debug, Clone, Copy)]
+pub struct Around {
+    pub stationmaster: bool,
+    pub pointsman: bool,
+}
+
+impl Around {
+    pub fn of(config: &Config) -> Self {
+        Self {
+            stationmaster: config.stationmaster.is_some(),
+            pointsman: config.pointsman.is_some(),
+        }
+    }
+}
+
 /// The kinds of items that a tenant has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -617,7 +677,7 @@ pub enum Kind {
 /// looked at here.
 pub fn read_item(
     defaults: &Defaults,
-    connected: bool,
+    around: Around,
     kind: Kind,
     (tenant, name): (&str, &str),
     spec: &Value,
@@ -632,7 +692,7 @@ pub fn read_item(
         tenant,
         hosts: &hosts,
         domain: None,
-        connected,
+        around,
         defaults: *defaults,
     };
     check.short_name("name", name);
@@ -815,7 +875,7 @@ struct Shared<'a> {
     tenant: &'a str,
     hosts: &'a BTreeMap<String, String>,
     domain: Option<&'a str>,
-    connected: bool,
+    around: Around,
     defaults: Defaults,
 }
 
@@ -841,6 +901,7 @@ impl Shared<'_> {
             below,
             methods: None,
             to: String::new(),
+            event: None,
             access: Access::Public,
             allow_from: Vec::new(),
             rate: self.defaults.rate,
@@ -879,13 +940,25 @@ impl Shared<'_> {
     /// A route as written, but for its path, which the caller sets.
     fn route(&self, check: &mut Check, at: &str, name: String, raw: RouteFile) -> Route {
         let tenant = self.tenant;
-        check.short_name(&format!("{at}.to"), &raw.to);
-        let access = access(check, at, raw.access, self.connected);
+        if raw.to.is_some() == raw.event.is_some() {
+            check.fail(at, "needs either `to` or `event`");
+        }
+        if let Some(to) = &raw.to {
+            check.short_name(&format!("{at}.to"), to);
+        }
+        let to = raw.to.unwrap_or_default();
+        if raw.event.is_some() && !self.around.pointsman {
+            check.fail(&format!("{at}.event"), "needs the `pointsman` section");
+        }
+        let event = raw.event.map(|raw| event(check, at, raw));
+        let access = access(check, at, raw.access, self.around.stationmaster);
         let host = raw.host.to_ascii_lowercase();
         if !self.owns(&host) {
             check.fail(&format!("{at}.host"), "is not a host of this tenant");
         }
         let methods = raw.methods.map(|methods| methods_of(check, at, methods));
+        // Whoever only looks at an address makes no event.
+        let methods = methods.or_else(|| event.is_some().then(|| vec![Method::POST]));
         let field = format!("{at}.timeout");
         let timeout = check.value(&field, raw.timeout, self.defaults.timeout, duration);
         if timeout.is_zero() {
@@ -912,7 +985,8 @@ impl Shared<'_> {
             path: String::new(),
             below: false,
             methods,
-            to: raw.to,
+            to,
+            event,
             access,
             allow_from: allow_from.unwrap_or_default(),
             rate,
@@ -1073,6 +1147,74 @@ fn cors(check: &mut Check, at: &str, raw: CorsFile) -> Cors {
         headers: raw.headers,
         credentials: raw.credentials,
         max_age,
+    }
+}
+
+/// What gatehouse, or the event's format, says already. The last are for what comes later.
+const TAKEN: [&str; 16] = [
+    "specversion",
+    "id",
+    "source",
+    "type",
+    "time",
+    "subject",
+    "datacontenttype",
+    "dataschema",
+    "data",
+    "caller",
+    "user",
+    "userissuer",
+    "context",
+    "traceparent",
+    "tracestate",
+    "apikey",
+];
+
+fn event(check: &mut Check, at: &str, raw: EventFile) -> Event {
+    let plain = |b: u8| b.is_ascii_graphic() && !b"\"%".contains(&b);
+    if !(1..=255).contains(&raw.kind.len()) || !raw.kind.bytes().all(plain) {
+        let problem = "must be 1 to 255 ASCII characters, without spaces, quotes and %";
+        check.fail(&format!("{at}.event.type"), problem);
+    }
+    if raw.keep_headers.len() > 16 {
+        check.fail(&format!("{at}.event.keep_headers"), "takes at most 16");
+    }
+    let mut keep_headers: Vec<(HeaderName, HeaderName)> = Vec::new();
+    for (header, attribute) in raw.keep_headers {
+        let at = format!("{at}.event.keep_headers.{header}");
+        let name = HeaderName::from_bytes(header.as_bytes());
+        let Ok(name) = name else {
+            check.fail(&at, "is not a header");
+            continue;
+        };
+        if !forward::passed_on(name.as_str()) {
+            check.fail(&at, "is removed from every request");
+        }
+        // pointsman writes events to its disk, and sends them to all that subscribe.
+        if ["authorization", "cookie"].contains(&name.as_str()) {
+            check.fail(&at, "may not be stored; an authorizer can look at it");
+        }
+        let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        if !(1..=20).contains(&attribute.len()) || !attribute.bytes().all(plain) {
+            let problem = "its attribute must be 1 to 20 lowercase letters and digits";
+            check.fail(&at, problem);
+            continue;
+        }
+        if TAKEN.contains(&attribute.as_str()) {
+            check.fail(&at, &format!("`{attribute}` is set by gatehouse"));
+        }
+        let Ok(attribute) = HeaderName::try_from(format!("ce-{attribute}")) else {
+            continue;
+        };
+        let same = |(one, other): &(HeaderName, HeaderName)| *one == name || *other == attribute;
+        if keep_headers.iter().any(same) {
+            check.fail(&at, "is there twice, or its attribute is");
+        }
+        keep_headers.push((name, attribute));
+    }
+    Event {
+        kind: raw.kind,
+        keep_headers,
     }
 }
 

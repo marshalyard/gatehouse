@@ -236,6 +236,25 @@ async fn hosts_routes_and_apis_come_and_go_while_it_runs() {
 }
 
 #[tokio::test]
+async fn a_route_that_is_answered_later_needs_pointsman() {
+    let spec = json!({ "host": "shop.example", "path": "/hook", "access": "public",
+                       "event": { "type": "order.received" } });
+    let mut world = Yard::new().await;
+    world.host("shop.example", "shop").await;
+    world.route("shop", "hook", spec.clone()).await;
+    assert!(world.done().await.contains("needs the `pointsman` section"));
+    world.becomes("shop.example", "/hook", 404).await;
+
+    let mut world = Yard::stopped().await;
+    world.rest = "pointsman: { url: 'http://127.0.0.1:9' }".into();
+    world.start().await;
+    world.host("shop.example", "shop").await;
+    world.route("shop", "hook", spec).await;
+    // It is there, and takes only POST.
+    world.becomes("shop.example", "/hook", 405).await;
+}
+
+#[tokio::test]
 async fn what_is_wrong_is_refused_and_what_was_there_goes_on() {
     let mut yard = Yard::new().await;
     yard.host("shop.example", "shop").await;

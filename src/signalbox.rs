@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::{timeout, Instant};
 
-use crate::config::{clashing, is_host, read_item, Config, Kind, Route};
+use crate::config::{clashing, is_host, read_item, Around, Config, Kind, Route};
 use crate::server::State;
 
 /// How many documents are checked at once. Each tenant has one of these at most.
@@ -137,11 +137,11 @@ impl Served {
     /// Goes on with another config of the file.
     pub fn rebase(&self, base: Config) {
         let mut table = self.table();
-        let connected = base.stationmaster.is_some();
+        let around = Around::of(&base);
         for held in table.items.values_mut() {
             let name = (held.tenant.as_str(), held.name.as_str());
             // It was read before, and no default makes an item wrong.
-            if let Ok(routes) = read_item(&base.defaults, connected, held.kind, name, &held.spec) {
+            if let Ok(routes) = read_item(&base.defaults, around, held.kind, name, &held.spec) {
                 held.routes = routes;
             }
         }
@@ -263,8 +263,8 @@ impl Told {
         tenant::check_name(name.0).map_err(|problem| format!("tenant: {problem}"))?;
         let routes = match kind {
             Kind::Route => {
-                let (defaults, connected) = self.reads_with();
-                read_item(&defaults, connected, kind, name, &item.spec)?
+                let (defaults, around) = self.reads_with();
+                read_item(&defaults, around, kind, name, &item.spec)?
             }
             Kind::Api => match self.document(item, name).await {
                 Some(read) => read?,
@@ -320,9 +320,9 @@ impl Told {
         Ok(Progress::Done)
     }
 
-    fn reads_with(&self) -> (crate::config::Defaults, bool) {
+    fn reads_with(&self) -> (crate::config::Defaults, Around) {
         let table = self.served.table();
-        (table.base.defaults, table.base.stationmaster.is_some())
+        (table.base.defaults, Around::of(&table.base))
     }
 
     /// What is in an API's document, or `None` while that is checked.
@@ -447,7 +447,7 @@ impl Checks {
         &mut self,
         item: &Item,
         (tenant, name): (&str, &str),
-        with: (crate::config::Defaults, bool),
+        with: (crate::config::Defaults, Around),
     ) -> Option<Read> {
         if let Some(check) = self
             .all
@@ -470,7 +470,7 @@ impl Checks {
         let (place, places) = (place.clone(), self.places.clone());
         let (checking, tell) = (self.checking.clone(), self.tell.clone());
         let asked = Asked {
-            connected: with.1,
+            connected: with.1.stationmaster,
             tenant: tenant.into(),
             name: name.into(),
             spec: item.spec.clone(),
@@ -607,7 +607,12 @@ pub fn check_api(input: impl io::Read) -> Result<String, String> {
     let asked: Asked = serde_json::from_reader(input).map_err(|problem| problem.to_string())?;
     let defaults = crate::config::Defaults::default();
     let name = (asked.tenant.as_str(), asked.name.as_str());
-    let read = read_item(&defaults, asked.connected, Kind::Api, name, &asked.spec);
+    let around = Around {
+        stationmaster: asked.connected,
+        // No operation of an API needs it.
+        pointsman: false,
+    };
+    let read = read_item(&defaults, around, Kind::Api, name, &asked.spec);
     let problem = read.err().map(short);
     serde_json::to_string(&Answer { problem }).map_err(|problem| problem.to_string())
 }

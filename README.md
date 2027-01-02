@@ -5,9 +5,9 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 The API gateway: it gives a function a public address. Its
 [design](https://marshalyard.github.io/docs/design/gatehouse.html) says where it is going.
 
-**So far (steps 1 to 5 and 7a, without TLS):** routes from a config file or an OpenAPI document, open to anyone, to whom stationmaster's policies
-let, or to whom a function of the tenant lets. A
-function gets each request as an event, as it does from pointsman.
+**So far (steps 1 to 7a, without TLS):** routes from a config file, an OpenAPI document or signalbox, open to anyone, to
+whom stationmaster's policies let, or to whom a function of the tenant lets. A function gets each request as an event, as
+it does from pointsman, and a route can also answer at once and leave the rest to pointsman.
 
 ## Use
 
@@ -22,6 +22,7 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
 - **`access` has to be written** for each route: `public` and `function` are open to anyone (`function` says that the
   function checks), and `stationmaster` needs `gatehouse:CallRoute` on `gatehouse:<tenant>:route/<name>`.
 - **Many routes at once** come from an OpenAPI document: see [below](#from-an-openapi-document).
+- **For a webhook,** a route can take `event` in place of `to`: see [below](#answered-later).
 - **An authorizer** decides instead, with `access: { authorizer: { function: check-session } }`: see below.
 - **Rates:** by default a client may ask a route 20 times a second, and all together 200 times. A client is an IPv4
   address, or the first 64 bits of an IPv6 one. Behind a proxy that is not in `server.behind`, everyone is one client.
@@ -95,6 +96,38 @@ sends its token in `Marshalyard-Token`, made with `stationmaster token --for gat
 they are in `ce-caller`. With `logbook`, each refusal is a line about its route, with the answer's trace ID; at most
 60 a minute for a route.
 
+## Answered later
+
+```yaml
+pointsman:
+  url: http://pointsman:8080
+tenants:
+  shop:
+    routes:
+      new-order:
+        host: shop.example
+        path: /webhooks/orders/*
+        event:
+          type: order.received
+          keep_headers: { X-GitHub-Event: githubevent }   # at most 16; each becomes an attribute
+        access: public
+```
+
+The client gets `202` and `{"id":"…"}` once pointsman has stored the event. What subscribes to `order.received` runs then,
+with retries.
+
+- **The function gets the body** as it came, with its `content-type`, and what else is an attribute: `ce-subject` is the
+  path below the route, and `keep_headers` names headers. Other headers, the method and the query are not kept.
+- **Only `POST`,** unless `methods` says more.
+- **`Idempotency-Key`** becomes the event's ID. pointsman still takes the event each time, so the function has to look at it.
+- **A client cannot write the event itself:** its `ce-*` headers are removed, and a body of the type
+  `application/cloudevents` gets `415`. Who may send real events has an account, and uses pointsman.
+- **`Authorization` and `Cookie` cannot be kept,** as pointsman writes events to its disk. An authorizer can look at them.
+- **`502`** if nothing subscribes to the event: it would be lost. The log says so.
+- **The largest body** is the smaller of `server.max_request_size` and pointsman's `server.max_event_size`, which is
+  64 KiB unless set.
+- **An API's operation cannot do this yet.**
+
 ## With signalbox
 
 With a `signalbox` section, hosts, routes and APIs come from signalbox while gatehouse runs, and `hosts` and `tenants`
@@ -148,10 +181,10 @@ function's, has `Gatehouse-Refused` too:
 | 405 | `method` | the path's routes take other methods |
 | 408 | `slow` | the body took too long |
 | 413 | `too-large` | the body is too large |
-| 415 | `media-type` | the API's operation does not take a body of this type, or a compressed one |
-| 502 | `failed` | roundhouse refused the call, or the function's answer could not be passed on |
+| 415 | `media-type` | the API's operation does not take a body of this type, or a compressed one; or a CloudEvent was sent to a route with `event` |
+| 502 | `failed` | roundhouse or pointsman refused the request, or the function's answer could not be passed on |
 | 429 | `rate` | too many requests; `Retry-After` says when |
-| 503 | `busy`, `unavailable` | too many requests at once; roundhouse cannot be reached; or no permissions were received yet; or the authorizer failed |
+| 503 | `busy`, `unavailable` | too many requests at once; roundhouse or pointsman cannot be reached; or no permissions were received yet; or the authorizer failed |
 | 504 | `timeout` | the route's `timeout` passed |
 
 ## Operation

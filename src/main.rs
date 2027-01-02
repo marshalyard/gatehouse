@@ -84,7 +84,10 @@ fn table(config: &Config) -> String {
         let to = match &route.own {
             Some(Own::Document(_)) => "its API's document".to_string(),
             Some(Own::Unavailable) => "nothing".to_string(),
-            None => format!("{}/{}", route.tenant, route.to),
+            None => match &route.event {
+                Some(event) => format!("event {}", event.kind),
+                None => format!("{}/{}", route.tenant, route.to),
+            },
         };
         table.push_str(&format!(
             "{:<14} {} {}{}{below} -> {to}\n",

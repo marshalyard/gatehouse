@@ -29,6 +29,14 @@ fn check_shows_what_is_open_to_whom() {
         String::from_utf8_lossy(&good.stdout),
         "public         * shop.example/orders/* -> shop/orders-api\n"
     );
+    let later = ROUTES.replace("to: orders-api", "event: { type: order.received }");
+    let later = check(&format!(
+        "roundhouse: {{ url: 'http://r:1' }}\npointsman: {{ url: 'http://p:1' }}{later}"
+    ));
+    assert_eq!(
+        String::from_utf8_lossy(&later.stdout),
+        "public         POST shop.example/orders/* -> event order.received\n"
+    );
     let bad = check("roundhouse: { url: 'nowhere' }\n");
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("roundhouse.url"));
