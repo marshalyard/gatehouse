@@ -160,6 +160,40 @@ pub enum Own {
     Document(Bytes),
     /// What is written for this path is wrong, so there is nothing that could be served.
     Unavailable,
+    /// The events that are sent to this route, as they come.
+    Channel(Channel),
+}
+
+/// Who gets an event that is sent to a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// Everyone who listens.
+    All,
+    /// Only the user that it names as its subject.
+    Own,
+}
+
+impl Route {
+    /// As `shop/orders`.
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.tenant, self.name)
+    }
+
+    pub fn channel(&self) -> Option<Channel> {
+        match self.own {
+            Some(Own::Channel(channel)) => Some(channel),
+            _ => None,
+        }
+    }
+
+    /// Whether who was let in by `before` would be by this, and gets the same.
+    pub fn lets_in_as(&self, before: &Route) -> bool {
+        let of = |route: &Route| (route.channel(), route.below);
+        of(self) == of(before)
+            && (&self.host, &self.path) == (&before.host, &before.path)
+            && (&self.access, &self.cors) == (&before.access, &before.cors)
+            && self.allow_from == before.allow_from
+    }
 }
 
 /// How fast a route may be asked.
@@ -402,6 +436,8 @@ struct RouteFile {
     to: Option<String>,
     /// In place of `to`: pointsman gets the request, and the client its answer at once.
     event: Option<EventFile>,
+    /// In place of `to`: the client gets the events that are sent to this route.
+    channel: Option<String>,
     /// Has to be written: a forgotten line must not make something public.
     access: Option<AccessFile>,
     timeout: Option<String>,
@@ -1069,8 +1105,9 @@ impl Shared<'_> {
     /// A route as written, but for its path, which the caller sets.
     fn route(&self, check: &mut Check, at: &str, name: String, raw: RouteFile) -> Route {
         let tenant = self.tenant;
-        if raw.to.is_some() == raw.event.is_some() {
-            check.fail(at, "needs either `to` or `event`");
+        let does = [raw.to.is_some(), raw.event.is_some(), raw.channel.is_some()];
+        if does.iter().filter(|is_there| **is_there).count() != 1 {
+            check.fail(at, "needs either `to`, `event` or `channel`");
         }
         if let Some(to) = &raw.to {
             check.short_name(&format!("{at}.to"), to);
@@ -1089,17 +1126,34 @@ impl Shared<'_> {
         if !self.owns(&host) {
             check.fail(&format!("{at}.host"), "is not a host of this tenant");
         }
-        let is_other = raw.stream || event.is_some();
+        let is_other = raw.stream || event.is_some() || raw.channel.is_some();
         let cache = raw.cache.map(|raw| {
             let open = matches!(access, Access::Public | Access::Function);
             if is_other || !open {
                 let problem =
-                    "is only for routes that anyone may call, without `stream` or `event`";
+                    "is only for routes that anyone may call, without `stream`, `event` or `channel`";
                 check.fail(&format!("{at}.cache"), problem);
             }
             cache(check, at, raw)
         });
-        let methods = raw.methods.map(|methods| methods_of(check, at, methods));
+        let own = raw.channel.as_ref().map(|word| {
+            for (field, is_there) in [
+                ("stream", raw.stream),
+                ("methods", raw.methods.is_some()),
+                ("timeout", raw.timeout.is_some()),
+                ("concurrency", raw.concurrency.is_some()),
+            ] {
+                if is_there {
+                    let problem = "does not go with `channel`, which calls no function";
+                    check.fail(&format!("{at}.{field}"), problem);
+                }
+            }
+            Own::Channel(channel(check, at, word, &access, self.around))
+        });
+        let methods = match own {
+            Some(_) => Some(vec![Method::GET]),
+            None => raw.methods.map(|methods| methods_of(check, at, methods)),
+        };
         // Whoever only looks at an address makes no event.
         let methods = methods.or_else(|| event.is_some().then(|| vec![Method::POST]));
         let field = format!("{at}.timeout");
@@ -1139,7 +1193,7 @@ impl Shared<'_> {
             stream: raw.stream,
             cache,
             operation: None,
-            own: None,
+            own,
         }
     }
 
@@ -1351,6 +1405,30 @@ const TAKEN: [&str; 16] = [
     "tracestate",
     "apikey",
 ];
+
+fn channel(check: &mut Check, at: &str, word: &str, access: &Access, around: &Around) -> Channel {
+    let field = format!("{at}.channel");
+    if !around.stationmaster {
+        // Without it nobody could say who sends the events.
+        check.fail(&field, "needs the `stationmaster` section");
+    }
+    match word {
+        "all" => Channel::All,
+        "own" => {
+            if !matches!(access, Access::Authorizer(_) | Access::Jwt(_)) {
+                let problem =
+                    "`own` needs `access` with `jwt` or an `authorizer`, which say who listens";
+                check.fail(&field, problem);
+            }
+            Channel::Own
+        }
+        _ => {
+            let problem = "must be `all`, or `own` for the events whose subject is the user";
+            check.fail(&field, problem);
+            Channel::Own
+        }
+    }
+}
 
 fn event(check: &mut Check, at: &str, raw: EventFile) -> Event {
     let plain = |b: u8| b.is_ascii_graphic() && !b"\"%".contains(&b);

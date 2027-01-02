@@ -372,11 +372,15 @@ fn mistakes_in_such_a_route_are_found() {
     );
     for (pointsman, route, problem) in [
         ("", "event: { type: a }", "needs the `pointsman` section"),
-        (THERE, "timeout: 1s", "needs either `to` or `event`"),
+        (
+            THERE,
+            "timeout: 1s",
+            "needs either `to`, `event` or `channel`",
+        ),
         (
             THERE,
             "to: f, event: { type: a }",
-            "needs either `to` or `event`",
+            "needs either `to`, `event` or `channel`",
         ),
         (THERE, "event: { type: '' }", "event.type"),
         (THERE, "event: { type: 'a b' }", "event.type"),

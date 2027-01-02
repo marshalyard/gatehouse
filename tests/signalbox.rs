@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 use telegraph::connection::Times;
 use telegraph::testing::{Followed, Provider, Stationmaster};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -777,4 +779,41 @@ async fn a_new_version_of_a_function_begins_anew() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(bytes(&yard).await > 0);
+}
+
+/// What another tenant declares, or what is wrong in it, ends nobody's listening.
+#[tokio::test]
+async fn who_listens_goes_on_until_the_route_itself_changes() {
+    let mut yard = Yard::new().await;
+    yard.host("shop.example", "shop").await;
+    yard.host("bank.example", "bank").await;
+    let news = |path: &str| json!({ "host": "shop.example", "path": path, "channel": "all", "access": "public" });
+    yard.route("shop", "news", news("/news")).await;
+    yard.becomes("shop.example", "/nothing", 404).await;
+    let mut listener = TcpStream::connect(&yard.gate().address).await.unwrap();
+    let request = "GET /news HTTP/1.1\r\nhost: shop.example\r\n\r\n";
+    listener.write_all(request.as_bytes()).await.unwrap();
+    let mut got = vec![0; 1024];
+    while !String::from_utf8_lossy(&got).contains("retry: ") {
+        assert!(listener.read(&mut got).await.unwrap() > 0);
+    }
+    yard.route("bank", "web", open("bank.example", "/web"))
+        .await;
+    yard.becomes("bank.example", "/web", 200).await;
+    yard.route(
+        "bank",
+        "web",
+        json!({ "host": "bank.example", "channel": "x" }),
+    )
+    .await;
+    yard.route("shop", "web", open("shop.example", "/web"))
+        .await;
+    yard.becomes("shop.example", "/web", 200).await;
+    let wait = Duration::from_millis(300);
+    let more = tokio::time::timeout(wait, listener.read(&mut got)).await;
+    assert!(more.is_err(), "it ended, or something was sent");
+    yard.route("shop", "news", news("/other")).await;
+    let end = tokio::time::timeout(Duration::from_secs(5), listener.read(&mut got)).await;
+    let length = end.expect("it goes on").unwrap();
+    assert_eq!(&got[..length], b"0\r\n\r\n");
 }

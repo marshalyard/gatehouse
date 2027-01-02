@@ -24,6 +24,7 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
 - **Many routes at once** come from an OpenAPI document: see [below](#from-an-openapi-document).
 - **For a webhook,** a route can take `event` in place of `to`: see [below](#answered-later).
 - **For text that a function writes as it goes,** there is `stream: true`: see [below](#bit-by-bit).
+- **For a page that wants to know at once,** there is `channel` in place of `to`: see [below](#events-to-the-browser).
 - **For pages that many ask for,** there is `cache: { max: 5m }`: see [below](#a-cache).
 - **An authorizer** decides instead, with `access: { authorizer: { function: check-session } }`: see below.
 - **Users of an application** are let in by their tokens, with `access: { jwt: { issuer: …, audience: … } }`: see below.
@@ -222,6 +223,43 @@ server-sent events, text from a language model, or a large download. roundhouse 
 - **At once:** 32 requests of a tenant to routes that stream, besides the other limits. A stream keeps its place until it ends.
 - A client that reads slowly slows the function down.
 - If gatehouse stops, streams end early. A browser's `EventSource` connects again by itself.
+
+## Events to the browser
+
+```yaml
+news: { host: shop.example, path: /news, channel: all, access: public }
+mine: { host: shop.example, path: /mine, channel: own, access: { authorizer: { function: check-session, identity: [cookie] } } }
+```
+
+Whoever asks for such a route gets [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) for as long
+as they stay, and no function runs for it. What is sent to the route comes from pointsman, by a subscription in signalbox with
+`to: { channel: mine }`. An event becomes `id`, `event`, which is its type, and `data`.
+
+```js
+function listen() {
+  const events = new EventSource("/mine");
+  events.onopen = readState;                                   // what was missed while nobody listened
+  events.addEventListener("order.shipped", (e) => show(JSON.parse(e.data)));
+  events.onerror = () => {                                     // a refusal is not tried again by itself
+    if (events.readyState === EventSource.CLOSED) setTimeout(listen, 5000);
+  };
+}
+```
+
+- **`own`** gives a user only events whose subject is that user, as the `jwt` or the authorizer says. Nothing that a client writes
+  changes that. An event without a subject is refused. **`all`** gives every event to everyone whom `access` lets in.
+- **`EventSource` sends cookies and no `Authorization`.** So use an authorizer that reads the cookie, or read the answer of
+  `fetch`, which can send a token.
+- **Nothing is stored.** Who is not connected misses an event, so read the state first, and again after each `open`. One event can
+  come twice, with the same `id`.
+- **It ends after 15 minutes,** and the browser connects again by itself. So whoever may no longer listen stops hearing after that at
+  the latest. A change of the route ends it at once.
+- **Limits:** 64 KiB for an event, which has to be text; 10 listeners for each client, 250 for each tenant and 500 in all. One for
+  whom more than 128 KiB wait is disconnected, and holds up nobody.
+- **Who may send:** pointsman, for a destination of the same tenant, and whom a policy allows `gatehouse:SendToChannel` on
+  `gatehouse:<tenant>:route/<name>`. They `POST` a CloudEvent to `/tenants/<tenant>/channels/<name>` of `server.manage`. This needs
+  stationmaster.
+- `gatehouse_events_passed_total` counts, and `gatehouse_requests_running` says how many listen.
 
 ## A cache
 

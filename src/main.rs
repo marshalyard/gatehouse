@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use gatehouse::config::{self, Config, Loaded, Own};
+use gatehouse::config::{self, Channel, Config, Loaded, Own};
 use gatehouse::server::{Reload, Server};
 use gatehouse::signalbox::{self, Checking};
 use telegraph::log::Shipper;
@@ -84,6 +84,8 @@ fn table(config: &Config) -> String {
         let to = match &route.own {
             Some(Own::Document(_)) => "its API's document".to_string(),
             Some(Own::Unavailable) => "nothing".to_string(),
+            Some(Own::Channel(Channel::All)) => "the events sent to it".to_string(),
+            Some(Own::Channel(Channel::Own)) => "the user's events sent to it".to_string(),
             None => match &route.event {
                 Some(event) => format!("event {}", event.kind),
                 None => format!("{}/{}", route.tenant, route.to),

@@ -22,6 +22,7 @@ struct Route {
     cut_off: u64,
     asked: u64,
     cached: u64,
+    passed: u64,
     bytes_in: u64,
     bytes_out: u64,
 }
@@ -92,6 +93,10 @@ impl Metrics {
         self.all().routes.entry(route.into()).or_default().cached += 1;
     }
 
+    pub fn passed(&self, route: &str, listeners: u64) {
+        self.all().routes.entry(route.into()).or_default().passed += listeners;
+    }
+
     /// `status` is `None` when the client left before there was one.
     pub fn ended(
         &self,
@@ -152,7 +157,7 @@ impl Metrics {
             text.sample(count, &label(name), route.count);
         }
         type Of = fn(&Route) -> u64;
-        let simple: [(&str, &str, &str, Of); 6] = [
+        let simple: [(&str, &str, &str, Of); 7] = [
             (
                 "gatehouse_requests_running",
                 "gauge",
@@ -188,6 +193,12 @@ impl Metrics {
                 "counter",
                 "Answers that were given again, without the function.",
                 |r| r.cached,
+            ),
+            (
+                "gatehouse_events_passed_total",
+                "counter",
+                "Events that were sent to someone who listens, for each of those.",
+                |r| r.passed,
             ),
         ];
         for (metric, kind, help, of) in simple {

@@ -1,6 +1,6 @@
 //! What a config may say, and above all what it may not.
 
-use gatehouse::config::{self, Config};
+use gatehouse::config::{self, Channel, Config};
 
 fn load(text: &str) -> Result<Config, String> {
     config::load(text, &|_| None).map_err(|problems| problems.to_string())
@@ -307,6 +307,66 @@ fn an_event_has_no_answer_to_stream() {
     let event = "host: shop.example, path: /a, event: { type: a.b }, access: public, stream: true";
     let problems = with_route(event).unwrap_err();
     assert!(problems.contains("a.stream: "), "{problems}");
+}
+
+#[test]
+fn a_route_may_be_a_channel() {
+    let station = format!(
+        "stationmaster: {{ url: 'http://s:1', public_key: '{}' }}\n",
+        "ab".repeat(32)
+    );
+    let with = |rest: &str| {
+        load(&format!(
+            "{station}roundhouse: {{ url: 'http://r:1' }}\nhosts: {{ shop.example: {{ tenant: shop }} }}\n\
+             tenants: {{ shop: {{ routes: {{ a: {{ host: shop.example, path: /a, {rest} }} }} }} }}\n"
+        ))
+    };
+    let users = "access: { jwt: { issuer: 'https://login.example', audience: a } }";
+    let open = with("channel: all, access: public").unwrap();
+    assert_eq!(open.routes[0].channel(), Some(Channel::All));
+    assert_eq!(open.routes[0].methods, Some(vec![http::Method::GET]));
+    let own = with(&format!(
+        "channel: own, {users}, cors: {{ origins: ['*'] }}"
+    ))
+    .unwrap();
+    assert_eq!(own.routes[0].channel(), Some(Channel::Own));
+    for (bad, place) in [
+        // Nobody could be meant.
+        ("channel: own, access: public", "a.channel: "),
+        ("channel: own, access: function", "a.channel: "),
+        ("channel: own, access: stationmaster", "a.channel: "),
+        ("channel: some, access: public", "a.channel: "),
+        ("channel: all, to: f, access: public", "a: needs either"),
+        (
+            "channel: all, event: { type: t }, access: public",
+            "a: needs either",
+        ),
+        ("channel: all, access: public, stream: true", "a.stream: "),
+        ("channel: all, access: public, timeout: 5s", "a.timeout: "),
+        (
+            "channel: all, access: public, concurrency: 5",
+            "a.concurrency: ",
+        ),
+        (
+            "channel: all, access: public, methods: [POST]",
+            "a.methods: ",
+        ),
+        (
+            "channel: all, access: public, cache: { max: 5m }",
+            "a.cache: ",
+        ),
+        ("channel: all", "a.access: "),
+    ] {
+        let problem = with(bad).unwrap_err();
+        assert!(problem.contains(place), "{bad}: {problem}");
+    }
+    // Nobody could say who sends the events.
+    let alone = with_route("host: shop.example, path: /a, channel: all, access: public");
+    let problem = alone.unwrap_err();
+    assert!(
+        problem.contains("a.channel: needs the `stationmaster`"),
+        "{problem}"
+    );
 }
 
 #[test]

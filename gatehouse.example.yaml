@@ -62,6 +62,11 @@ tenants:
       #   path: /webhooks/orders
       #   event: { type: order.received, keep_headers: { X-GitHub-Event: githubevent } }
       #   access: public
+      # news:                              # whoever listens gets what pointsman sends to this route
+      #   host: shop.example
+      #   path: /news
+      #   channel: all                     # or own: only events whose subject is the user
+      #   access: public
     # apis:                                # many routes, from an OpenAPI 3.1 document
     #   catalog:
     #     host: shop.example

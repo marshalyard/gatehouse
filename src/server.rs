@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::header::{
-    ACCESS_CONTROL_REQUEST_METHOD, AGE, ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST,
-    ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
+    ACCESS_CONTROL_REQUEST_METHOD, AGE, ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH,
+    CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -39,8 +39,9 @@ use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use crate::authorizer::{self, Verdict};
 use crate::cache::{self, Answer, Asking, Cache, Found, Key};
+use crate::channel::{self, Channels, Event, Listening};
 use crate::checker::{self, Checker};
-use crate::config::{self, Access, Authorizer, Config, Network, Own, Route};
+use crate::config::{self, Access, Authorizer, Channel, Config, Network, Own, Route};
 use crate::held::{Held, Room};
 use crate::jwt::{self, Issuers, Jwt};
 use crate::kept::Kept;
@@ -52,7 +53,8 @@ use crate::rate::{self, Rates};
 use crate::{browser, forward, later, route};
 
 const CONNECTIONS: usize = 1024;
-const MANAGE_CONNECTIONS: usize = 16;
+/// Each of pointsman's deliveries to a channel is a short one of its own, so that none waits for those.
+const MANAGE_CONNECTIONS: usize = 128;
 /// For the whole body of a request, and between two parts of it.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_PAUSE: Duration = Duration::from_secs(10);
@@ -60,6 +62,8 @@ const BODY_PAUSE: Duration = Duration::from_secs(10);
 const UPLOADS: u32 = 32;
 /// How many requests of one tenant may be at routes that stream.
 const STREAMS: u32 = 32;
+/// How many may listen to channels: one client, those of one tenant, and all.
+const LISTENERS: [u32; 3] = [10, 250, 500];
 /// How long roundhouse is tried again, as when it restarts.
 const REACH: Duration = Duration::from_secs(3);
 
@@ -105,6 +109,9 @@ pub struct State {
     cache: Cache,
     /// Requests that wait for another one's answer. They have no place among those that run.
     waiting: Arc<Running>,
+    channels: Channels,
+    /// Those who listen to them. They have no place among the requests that run.
+    listening: Arc<Running>,
     /// Becomes true when gatehouse stops. Streams would keep it waiting.
     stopping: watch::Sender<bool>,
 }
@@ -115,6 +122,7 @@ impl State {
         self.issuers.keep(&config);
         self.config.replace(config);
         self.known.store(true, Ordering::Release);
+        self.channels.keep(&self.config.get());
     }
 
     /// For a config from a file: nobody says which functions have changed with it.
@@ -156,6 +164,7 @@ impl Server {
         let issuers = Issuers::new(&config.server.allow_internal)?;
         let deletions = Deletions::default();
         let cache = Cache::default();
+        let channels = Channels::default();
         let guard = match &config.stationmaster {
             Some(settings) => {
                 std::fs::create_dir_all(&config.storage)?;
@@ -164,7 +173,8 @@ impl Server {
                     Guard::open_removing("gatehouse", settings, storage, times, &deletions).await;
                 let (guard, follow) = opened?;
                 tokio::spawn(follow);
-                tokio::spawn(remove(deletions.clone(), cache.clone()));
+                let removed = remove(deletions.clone(), cache.clone(), channels.clone());
+                tokio::spawn(removed);
                 Some(Arc::new(guard))
             }
             None => None,
@@ -190,6 +200,8 @@ impl Server {
                 held: Held::default(),
                 cache,
                 waiting: Arc::default(),
+                channels,
+                listening: Arc::default(),
                 stopping: watch::Sender::new(false),
             }),
         })
@@ -228,7 +240,7 @@ impl Server {
             },
             move |request| {
                 let state = state.clone();
-                async move { operated(&state, &request) }
+                async move { operated(&state, request).await }
             },
         ));
         let state = self.state.clone();
@@ -249,11 +261,12 @@ impl Server {
 }
 
 /// Only answers of a tenant are kept here, and its routes in the file are not served once it is deleted.
-async fn remove(deletions: Deletions, cache: Cache) {
+async fn remove(deletions: Deletions, cache: Cache, channels: Channels) {
     loop {
         deletions.asked().await;
         for tenant in deletions.wanted() {
             cache.forget_tenant(&tenant);
+            channels.forget_tenant(&tenant);
             deletions.done(&tenant);
         }
     }
@@ -286,7 +299,14 @@ impl Lines {
 #[derive(Clone)]
 struct Reason(String);
 
-fn operated(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>> {
+async fn operated(state: &State, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    if let Some((tenant, name)) = channel_at(request.uri().path()) {
+        let (tenant, name) = (tenant.to_string(), name.to_string());
+        let mut response = pass_on(state, &tenant, &name, request).await;
+        let headers = response.headers_mut();
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        return response;
+    }
     // What a proxy asks before it gets a certificate for a name.
     if request.uri().path() == "/hosts" {
         let config = state.config.get();
@@ -306,8 +326,144 @@ fn operated(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>>
             .metrics
             .render(state.guard.as_deref(), state.cache.size())
     };
-    operate(request, || state.readiness(), metrics)
+    operate(&request, || state.readiness(), metrics)
         .unwrap_or_else(|| answer(StatusCode::NOT_FOUND, "not found"))
+}
+
+/// The tenant and the route of `/tenants/shop/channels/orders`, or of `/channels/orders` for the default one.
+fn channel_at(path: &str) -> Option<(&str, &str)> {
+    let (tenant, rest) = match path.strip_prefix("/tenants/") {
+        Some(rest) => rest.split_once('/')?,
+        None => (DEFAULT, path.strip_prefix('/')?),
+    };
+    let name = rest.strip_prefix("channels/")?;
+    (!name.contains('/')).then_some((tenant, name))
+}
+
+/// Takes an event from pointsman for those who listen at a route.
+async fn pass_on(
+    state: &State,
+    tenant: &str,
+    name: &str,
+    request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if request.method() != Method::POST {
+        return answer(StatusCode::METHOD_NOT_ALLOWED, "only POST is served");
+    }
+    let later = |text| answer(StatusCode::SERVICE_UNAVAILABLE, text);
+    let Some(guard) = &state.guard else {
+        return later("there is no stationmaster");
+    };
+    if let Err(problem) = state.readiness() {
+        return later(&problem);
+    }
+    let (mut head, body) = request.into_parts();
+    let trace = head.headers.get(TRACEPARENT);
+    let trace = trace.and_then(|value| value.to_str().ok()?.split('-').nth(1));
+    let trace = trace.map_or_else(log::trace_id, String::from);
+    let caller = match guard.caller(&mut head.headers, false) {
+        Ok(caller) => caller,
+        Err(refusal) => return refusal,
+    };
+    let about = format!("gatehouse:{tenant}:route/{name}");
+    let Ok(resource) = about.parse::<Name>() else {
+        return answer(StatusCode::NOT_FOUND, "not found");
+    };
+    let ask = Ask {
+        caller: &caller,
+        action: "gatehouse:SendToChannel",
+        resource: &resource,
+        facts: &[],
+    };
+    if let Err(refusal) = guard.allow(&ask, Some(&trace)) {
+        return refusal;
+    }
+    let config = state.config.get();
+    let mut routes = config.routes.iter();
+    let route = routes
+        .find(|one| one.channel().is_some() && one.tenant == tenant && one.name == name)
+        .filter(|_| !state.deletions.is_deleted(tenant));
+    let Some(route) = route else {
+        return answer(StatusCode::NOT_FOUND, "there is no such channel");
+    };
+    let body = match telegraph::server::read(body, channel::LARGEST, BODY_TIMEOUT).await {
+        Ok(body) => body,
+        Err(refusal) => return refusal,
+    };
+    let refused = |reason: &str| {
+        // pointsman only says which status it got.
+        let text = format!("an event could not be sent to those who listen: {reason}");
+        warn(state, &about, &trace, &log::call_id(), text);
+        answer(StatusCode::UNPROCESSABLE_ENTITY, reason)
+    };
+    let event = match Event::read(&head.headers, &body) {
+        Ok(event) => event,
+        Err(reason) => return refused(&reason),
+    };
+    if route.channel() == Some(Channel::Own) && !event.has_subject() {
+        return refused("it has no subject, which says whose it is");
+    }
+    let passed = state.channels.send(route, &event);
+    state.metrics.passed(&route.label(), passed.listeners);
+    for _ in 0..passed.dropped {
+        state.metrics.cut_off(&route.label());
+    }
+    answer(StatusCode::OK, &format!("sent to {}", passed.listeners))
+}
+
+/// The events of a route for one who listens, or why there are none.
+fn listen(
+    state: &State,
+    route: &Route,
+    channel: Channel,
+    client: IpAddr,
+    said: Option<Verdict>,
+    record: &mut Record,
+) -> Result<Response<Reply>, Box<Response<Reply>>> {
+    let user = match said {
+        Some(Verdict::Allowed { user, .. }) => user,
+        _ => None,
+    };
+    if channel == Channel::Own && user.is_none() {
+        return Err(no(403, "nobody said who the user is"));
+    }
+    let [one, tenant, all] = LISTENERS;
+    let places = vec![
+        (format!("client {}", rate::client(client)), one),
+        (format!("{}/", route.tenant), tenant),
+        (String::new(), all),
+    ];
+    let label = route.label();
+    let Some(places) = state.listening.enter(places) else {
+        return Err(Box::new(too_many(state, &label)));
+    };
+    let mut stopping = state.stopping.subscribe();
+    let stop = async move {
+        let _ = stopping.wait_for(|stopping| *stopping).await;
+    };
+    let user = user.as_ref().map(HeaderValue::as_bytes);
+    let listening = state.channels.listen(route, user, stop);
+    // What ends those who listen may have come since the request did, and did not see this one.
+    let config = state.config.get();
+    let mut routes = config.routes.iter();
+    let is_there = routes.any(|now| now.label() == label && now.lets_in_as(route));
+    if !is_there || state.deletions.is_deleted(&route.tenant) {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        return Err(Box::new(refuse(status, "unavailable", "try again")));
+    }
+    let mut response = Response::new(Reply {
+        from: From::Channel(listening),
+        record: None,
+    });
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (CONTENT_TYPE, "text/event-stream"),
+        (CACHE_CONTROL, "no-store"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    record._places = places;
+    Ok(response)
 }
 
 /// An answer of gatehouse's own: its status, and the fixed word that says why.
@@ -555,6 +711,14 @@ async fn on_route(
     identity::take(&mut head.headers, false);
     if let Some(own) = &route.own {
         let mut response = match own {
+            Own::Channel(channel) => {
+                let said = said.map(|(_, said)| said);
+                let listening = listen(state, route, *channel, client, said, &mut record);
+                listening.unwrap_or_else(|response| {
+                    say(state, &about, trace, &event, &response);
+                    *response
+                })
+            }
             Own::Document(document) => {
                 let mut response = Response::new(Reply::own(Full::new(document.clone())));
                 let json = HeaderValue::from_static("application/json");
@@ -1660,6 +1824,7 @@ pub struct Reply {
 enum From {
     Own(Full<Bytes>),
     Function(Passing<Incoming>),
+    Channel(Listening),
 }
 
 impl Reply {
@@ -1694,6 +1859,7 @@ impl Body for Reply {
                 .poll_frame(task)
                 .map_err(|never| match never {}),
             From::Function(body) => Pin::new(body).poll_frame(task),
+            From::Channel(events) => events.next(task).map(|frame| frame.map(Ok)),
         };
         if let (Poll::Ready(Some(Err(problem))), Some(record)) = (&polled, &this.record) {
             record.state.metrics.cut_off(&record.label);
@@ -1711,6 +1877,7 @@ impl Body for Reply {
         match &self.from {
             From::Own(body) => body.is_end_stream(),
             From::Function(body) => body.is_end_stream(),
+            From::Channel(_) => false,
         }
     }
 
@@ -1718,6 +1885,7 @@ impl Body for Reply {
         match &self.from {
             From::Own(body) => body.size_hint(),
             From::Function(body) => body.size_hint(),
+            From::Channel(_) => SizeHint::default(),
         }
     }
 }
