@@ -488,7 +488,8 @@ async fn the_file_still_says_what_routes_leave_out() {
     yard.route("shop", "all", open("shop.example", "/*")).await;
     yard.api("shop", "items", api("shop.example", "/items"))
         .await;
-    yard.becomes("shop.example", "/api/items", 200).await;
+    // The other route answers for it until it is there.
+    assert_eq!(yard.done().await, "");
     yard.rest = "defaults: { rate: { per_client: 1/h } }\n".into();
     let (_, served, _) = yard.running.as_ref().unwrap();
     served.rebase(yard.config("http://127.0.0.1:1"));
@@ -497,6 +498,33 @@ async fn the_file_still_says_what_routes_leave_out() {
         assert_eq!(yard.status("shop.example", path).await, 503, "{path}");
         assert_eq!(yard.status("shop.example", path).await, 429, "{path}");
     }
+}
+
+/// The check of a document takes a while, in which the file can change.
+#[tokio::test]
+async fn a_document_that_was_checked_over_a_reload_gets_the_new_defaults() {
+    let mut yard = Yard::stopped().await;
+    yard.start().await;
+    yard.host("shop.example", "shop").await;
+    yard.stop();
+    let began = yard.folder.path().join("began");
+    yard.checking.program = yard.script(&format!(
+        ": > '{}'\n/bin/sleep 1\nexec '{PROGRAM}' check-api",
+        began.display()
+    ));
+    yard.start().await;
+    yard.signalbox.settled().await;
+    yard.signalbox.set(
+        "api",
+        "gatehouse:shop:api/items",
+        api("shop.example", "/items"),
+    );
+    until("the check begins", || began.exists()).await;
+    yard.rest = "defaults: { rate: { per_client: 1/h } }\n".into();
+    let (_, served, _) = yard.running.as_ref().unwrap();
+    served.rebase(yard.config("http://127.0.0.1:1"));
+    yard.becomes("shop.example", "/api/items", 503).await;
+    assert_eq!(yard.status("shop.example", "/api/items").await, 429);
 }
 
 #[test]

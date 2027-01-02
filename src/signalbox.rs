@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::{timeout, Instant};
 
-use crate::config::{clashing, is_host, read_item, Around, Config, Kind, Route};
+use crate::config::{clashing, is_host, read_item, Around, Config, Defaults, Kind, Route};
 use crate::server::State;
 
 /// How many documents are checked at once. Each tenant has one of these at most.
@@ -150,7 +150,14 @@ impl Served {
     }
 }
 
+/// What of the file matters to how an item is read.
+type With = (Defaults, Around);
+
 impl Table {
+    fn reads_with(&self) -> With {
+        (self.base.defaults, Around::of(&self.base))
+    }
+
     /// Whose name this is. One right below the domain is its tenant's, whether it exists or not.
     fn owner<'a>(&'a self, host: &'a str) -> Option<&'a str> {
         let label = self.label(host);
@@ -261,17 +268,22 @@ impl Told {
         let id = &item.id;
         let name = parts(id, &id.kind).ok_or("its name does not say what it is")?;
         tenant::check_name(name.0).map_err(|problem| format!("tenant: {problem}"))?;
-        let routes = match kind {
+        let (mut routes, with) = match kind {
             Kind::Route => {
-                let (defaults, around) = self.reads_with();
-                read_item(&defaults, around, kind, name, &item.spec)?
+                let with = self.reads_with();
+                (read_item(&with.0, with.1, kind, name, &item.spec)?, with)
             }
             Kind::Api => match self.document(item, name).await {
-                Some(read) => read?,
+                Some((read, with)) => (read?, with),
                 None => return Ok(Progress::Working("checking its document".into())),
             },
         };
         let mut table = self.served.table();
+        // The file may have changed since, and nothing would put the old defaults right later.
+        let now = table.reads_with();
+        if with != now {
+            routes = read_item(&now.0, now.1, kind, name, &item.spec)?;
+        }
         let host = item.spec["host"].as_str().unwrap_or_default();
         let host = host.to_ascii_lowercase();
         let has_host = table.owner(&host) == Some(name.0);
@@ -320,13 +332,12 @@ impl Told {
         Ok(Progress::Done)
     }
 
-    fn reads_with(&self) -> (crate::config::Defaults, Around) {
-        let table = self.served.table();
-        (table.base.defaults, Around::of(&table.base))
+    fn reads_with(&self) -> With {
+        self.served.table().reads_with()
     }
 
     /// What is in an API's document, or `None` while that is checked.
-    async fn document(&mut self, item: &Item, name: (&str, &str)) -> Option<Read> {
+    async fn document(&mut self, item: &Item, name: (&str, &str)) -> Option<(Read, With)> {
         let with = self.reads_with();
         if let Some(read) = self.checks.ask(item, name, with) {
             return Some(read);
@@ -408,6 +419,7 @@ type Read = Result<Vec<Route>, String>;
 
 struct Check {
     spec: Value,
+    with: With,
     number: u64,
     running: AbortHandle,
     /// Once it has ended, and until when that counts.
@@ -447,8 +459,8 @@ impl Checks {
         &mut self,
         item: &Item,
         (tenant, name): (&str, &str),
-        with: (crate::config::Defaults, Around),
-    ) -> Option<Read> {
+        with: With,
+    ) -> Option<(Read, With)> {
         if let Some(check) = self
             .all
             .get(&item.id)
@@ -457,7 +469,7 @@ impl Checks {
             match &check.verdict {
                 None => return None,
                 Some((verdict, until)) if until.is_none_or(|until| Instant::now() < until) => {
-                    return Some(verdict.clone());
+                    return Some((verdict.clone(), check.with));
                 }
                 Some(_) => {}
             }
@@ -511,6 +523,7 @@ impl Checks {
         };
         let check = Check {
             spec: item.spec.clone(),
+            with,
             number,
             running: tokio::spawn(check).abort_handle(),
             verdict: None,
@@ -605,7 +618,7 @@ fn limit_memory() -> Result<(), String> {
 pub fn check_api(input: impl io::Read) -> Result<String, String> {
     limit_memory()?;
     let asked: Asked = serde_json::from_reader(input).map_err(|problem| problem.to_string())?;
-    let defaults = crate::config::Defaults::default();
+    let defaults = Defaults::default();
     let name = (asked.tenant.as_str(), asked.name.as_str());
     let around = Around {
         stationmaster: asked.connected,

@@ -50,7 +50,7 @@ pub struct Config {
     pub tracing: Option<Tracing>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Defaults {
     pub timeout: Duration,
     pub concurrency: u32,
@@ -650,7 +650,7 @@ pub fn load_over(
 }
 
 /// The components that a route may need, and whether they are there.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Around {
     pub stationmaster: bool,
     pub pointsman: bool,
