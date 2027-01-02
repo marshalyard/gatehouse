@@ -191,6 +191,22 @@ fn a_mistake_in_a_key_leaves_that_key_as_it_was() {
     assert_eq!(names(&fresh, "shop"), [("zoo".into(), hash(ZOO))]);
 }
 
+/// Or whoever has it could go on.
+#[test]
+fn a_key_that_is_not_written_any_more_is_gone() {
+    let (before, _) = load(&keys(&hash(ACME)), None);
+    let (after, problems) = load(&keys(&hash("yard_new")), Some(&before));
+    assert!(problems.is_empty(), "{problems:?}");
+    let left = [("acme".into(), hash("yard_new")), ("zoo".into(), hash(ZOO))];
+    assert_eq!(names(&after, "shop"), left);
+    // Also if something is wrong with another one.
+    let without = keys("wrong").replace("zoo: {", "new: {");
+    let (after, problems) = load(&without, Some(&before));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let left = [("acme".into(), hash(ACME)), ("new".into(), hash(ZOO))];
+    assert_eq!(names(&after, "shop"), left);
+}
+
 #[test]
 fn keys_that_are_refused() {
     let read = |text: &str| {
