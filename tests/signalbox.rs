@@ -707,3 +707,74 @@ async fn the_check_has_little_memory_and_enough_for_a_large_document() {
         r#"{"problem":null}"#
     );
 }
+
+/// What is kept is from the code of then. It must not outlive that, and a change of one tenant must not
+/// empty what another has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_of_a_function_begins_anew() {
+    let mut yard = Yard::new().await;
+    yard.host("shop.example", "shop").await;
+    yard.host("bank.example", "bank").await;
+    let route = |host: &str, version: u64| {
+        json!({ "host": host, "path": "/*", "to": "page", "access": "public",
+                "cache": { "max": "1h" }, "versions": { "page": version } })
+    };
+    yard.route("shop", "all", route("shop.example", 1)).await;
+    yard.route("bank", "all", route("bank.example", 1)).await;
+    let document = json!({
+        "openapi": "3.1.0", "info": { "title": "a", "version": "1" },
+        "paths": { "/kept": { "get": { "operationId": "kept", "x-marshalyard":
+            { "function": "page", "access": "public", "cache": { "max": "1h" } } } } },
+    })
+    .to_string();
+    let api = |version: u64| json!({ "host": "api.example", "spec": document, "versions": { "page": version } });
+    yard.host("api.example", "shop").await;
+    yard.api("shop", "all", api(1)).await;
+    assert_eq!(yard.done().await, "");
+    yard.becomes("api.example", "/kept", 200).await;
+
+    // How often the function is asked if each is called twice.
+    let calls = async |yard: &Yard| {
+        let mut all = Vec::new();
+        for host in ["shop.example", "bank.example", "api.example"] {
+            let before = yard.gate().calls.all().len();
+            for _ in 0..2 {
+                assert_eq!(yard.status(host, "/kept").await, 200);
+            }
+            all.push(yard.gate().calls.all().len() - before);
+        }
+        all
+    };
+    assert_eq!(calls(&yard).await, [1, 1, 0]);
+    yard.route("shop", "all", route("shop.example", 2)).await;
+    assert_eq!(calls(&yard).await, [1, 0, 0]);
+    yard.api("shop", "all", api(2)).await;
+    assert_eq!(yard.done().await, "");
+    let start = Instant::now();
+    while calls(&yard).await != [0, 0, 1] {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the API has its old answers"
+        );
+    }
+
+    // Nothing of a deleted tenant is kept.
+    let bytes = async |yard: &Yard| {
+        let got = send(&yard.gate().manage, "GET", "/metrics", "x", "", "").await;
+        let mut lines = got.body.lines();
+        let line = lines.find_map(|line| line.strip_prefix("gatehouse_cache_bytes "));
+        line.unwrap().parse::<u64>().unwrap()
+    };
+    let before = bytes(&yard).await;
+    yard.stationmaster.delete_tenant("shop");
+    yard.stationmaster.settled().await;
+    let start = Instant::now();
+    while bytes(&yard).await * 3 > before {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "it is still kept"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(bytes(&yard).await > 0);
+}

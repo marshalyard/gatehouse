@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::header::{
-    ACCESS_CONTROL_REQUEST_METHOD, ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN,
-    RETRY_AFTER, WWW_AUTHENTICATE,
+    ACCESS_CONTROL_REQUEST_METHOD, AGE, ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+    ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -38,8 +38,9 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use crate::authorizer::{self, Verdict};
+use crate::cache::{self, Answer, Asking, Cache, Found, Key};
 use crate::checker::{self, Checker};
-use crate::config::{Access, Authorizer, Config, Network, Own, Route};
+use crate::config::{self, Access, Authorizer, Config, Network, Own, Route};
 use crate::held::{Held, Room};
 use crate::jwt::{self, Issuers, Jwt};
 use crate::kept::Kept;
@@ -68,6 +69,9 @@ const ROUNDHOUSE_REFUSED: HeaderName = HeaderName::from_static("roundhouse-refus
 const ROUNDHOUSE_TOKEN: HeaderName = HeaderName::from_static("roundhouse-token");
 /// How the answer of a function is wanted: as it is written, or else once it has ended well.
 const ROUNDHOUSE_ANSWER: HeaderName = HeaderName::from_static("roundhouse-answer");
+const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+/// What the cache did: RFC 9211.
+const CACHE_STATUS: HeaderName = HeaderName::from_static("cache-status");
 const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 
 type Problem = Box<dyn std::error::Error + Send + Sync>;
@@ -98,6 +102,9 @@ pub struct State {
     /// Requests whose body is not there yet. They have no place among those that run.
     arriving: Arc<Running>,
     held: Held,
+    cache: Cache,
+    /// Requests that wait for another one's answer. They have no place among those that run.
+    waiting: Arc<Running>,
     /// Becomes true when gatehouse stops. Streams would keep it waiting.
     stopping: watch::Sender<bool>,
 }
@@ -108,6 +115,11 @@ impl State {
         self.issuers.keep(&config);
         self.config.replace(config);
         self.known.store(true, Ordering::Release);
+    }
+
+    /// For a config from a file: nobody says which functions have changed with it.
+    pub fn forget(&self) {
+        self.cache.forget_all();
     }
 
     /// Whether it knows what is served, or why not.
@@ -143,6 +155,7 @@ impl Server {
             .build(connector);
         let issuers = Issuers::new(&config.server.allow_internal)?;
         let deletions = Deletions::default();
+        let cache = Cache::default();
         let guard = match &config.stationmaster {
             Some(settings) => {
                 std::fs::create_dir_all(&config.storage)?;
@@ -151,7 +164,7 @@ impl Server {
                     Guard::open_removing("gatehouse", settings, storage, times, &deletions).await;
                 let (guard, follow) = opened?;
                 tokio::spawn(follow);
-                tokio::spawn(remove(deletions.clone()));
+                tokio::spawn(remove(deletions.clone(), cache.clone()));
                 Some(Arc::new(guard))
             }
             None => None,
@@ -175,6 +188,8 @@ impl Server {
                 issuers,
                 arriving: Arc::default(),
                 held: Held::default(),
+                cache,
+                waiting: Arc::default(),
                 stopping: watch::Sender::new(false),
             }),
         })
@@ -233,11 +248,12 @@ impl Server {
     }
 }
 
-/// Nothing of a tenant is kept here, and its routes in the file are not served once it is deleted.
-async fn remove(deletions: Deletions) {
+/// Only answers of a tenant are kept here, and its routes in the file are not served once it is deleted.
+async fn remove(deletions: Deletions, cache: Cache) {
     loop {
         deletions.asked().await;
         for tenant in deletions.wanted() {
+            cache.forget_tenant(&tenant);
             deletions.done(&tenant);
         }
     }
@@ -285,7 +301,11 @@ fn operated(state: &State, request: &Request<Incoming>) -> Response<Full<Bytes>>
             false => answer(StatusCode::NOT_FOUND, "not served"),
         };
     }
-    let metrics = || state.metrics.render(state.guard.as_deref());
+    let metrics = || {
+        state
+            .metrics
+            .render(state.guard.as_deref(), state.cache.size())
+    };
     operate(request, || state.readiness(), metrics)
         .unwrap_or_else(|| answer(StatusCode::NOT_FOUND, "not found"))
 }
@@ -572,6 +592,22 @@ async fn on_route(
             }
         }
     }
+    let mut again = None;
+    if let Some(rule) = &route.cache {
+        let (key, asks) = match again_or_ask(state, route, rule, &event_of, &mut head, &body).await
+        {
+            Ok(asks) => asks,
+            Err(response) => {
+                let mut response = *response;
+                if response.headers().contains_key(REFUSED) {
+                    say(state, &about, trace, &event, &response);
+                }
+                response.body_mut().record = Some(record);
+                return response;
+            }
+        };
+        again = Some((rule, key, asks));
+    }
     let mut event_id = event.clone();
     let mut handed = None;
     if let Some(to) = &route.event {
@@ -645,6 +681,10 @@ async fn on_route(
     } else {
         event_of.add(&mut head.headers, &event, "http.request");
     }
+    if let Some((_, _, Asks::For(..))) = &again {
+        // The answer is for others, too.
+        head.headers.remove(FORWARDED_FOR);
+    }
     if let Some(caller) = &caller {
         if let Ok(value) = HeaderValue::from_str(caller.as_str()) {
             head.headers.insert("ce-caller", value);
@@ -671,13 +711,174 @@ async fn on_route(
             let stream = HeaderValue::from_static("stream");
             head.headers.insert(ROUNDHOUSE_ANSWER, stream);
         }
-        call(sending, route, head).await
+        let method = head.method.clone();
+        let response = call(sending, route, head).await;
+        match again {
+            Some((rule, key, asks)) => keep(state, route, rule, key, asks, &method, response).await,
+            None => response,
+        }
     };
     if response.headers().contains_key(REFUSED) {
         say(state, &about, trace, &event, &response);
     }
     response.body_mut().record = Some(record);
     response
+}
+
+/// Why the function is asked although its route has a cache.
+enum Asks {
+    /// Its answer is nobody's in particular. If there is one, others wait for it.
+    For(Option<Asking>, HeaderMap),
+    /// The request is no such one.
+    Else(&'static str),
+}
+
+/// An answer that was kept, or else what to do with that of the function.
+async fn again_or_ask(
+    state: &State,
+    route: &Route,
+    rule: &config::Cache,
+    event_of: &EventOf<'_>,
+    head: &mut http::request::Parts,
+    body: &Incoming,
+) -> Result<(Key, Asks), Box<Response<Reply>>> {
+    // First, as a client can have its own headers removed, and the key is of what the function gets.
+    forward::request(&mut head.headers);
+    let path = head.uri.path_and_query().map(PathAndQuery::as_str);
+    let values = |name: &HeaderName| -> Vec<Vec<u8>> {
+        let values = head.headers.get_all(name).iter();
+        values.map(|value| value.as_bytes().to_vec()).collect()
+    };
+    let vary: Vec<_> = rule.vary.iter().map(values).collect();
+    let of = (&route.name, &route.to, rule.version, event_of.proto, &vary);
+    let place = (&route.tenant, event_of.host, path);
+    let key = state.cache.key(&place, &(of, &rule.vary));
+    let has_body = !body.is_end_stream();
+    if let Err(why) = cache::may_answer(&head.method, &head.headers, has_body) {
+        return Ok((key, Asks::Else(why)));
+    }
+    let label = format!("{}/{}", route.tenant, route.name);
+    let until = Instant::now() + route.timeout;
+    let (mut has_waited, mut is_over) = (false, false);
+    let asking = loop {
+        let mut over = match state.cache.find(key) {
+            Found::Kept(kept) => {
+                state.metrics.cached(&label);
+                let how = match has_waited {
+                    true => "fwd=miss; collapsed".to_string(),
+                    false => format!("hit; ttl={}", kept.left().as_secs()),
+                };
+                return Err(Box::new(given(&kept, &head.headers, &how)));
+            }
+            Found::Missing(asking) => break Some(asking),
+            // Its answer was not one to keep, so each asks for itself.
+            Found::Asked(_) if is_over => break None,
+            Found::Asked(over) => over,
+        };
+        let most = state.config.get().server.max_concurrency;
+        let wanted = vec![
+            (format!("{}/", route.tenant), most),
+            (String::new(), most.saturating_mul(2)),
+        ];
+        let Some(_place) = state.waiting.enter(wanted) else {
+            return Err(Box::new(too_many(state, &label)));
+        };
+        has_waited = true;
+        let waited = timeout_at(until, over.wait_for(|over| *over)).await;
+        // If not, whoever asked has left.
+        is_over = match waited {
+            Err(_) => return Err(Box::new(took_too_long())),
+            Ok(said) => said.is_ok(),
+        };
+    };
+    let client = std::mem::take(&mut head.headers);
+    for name in &rule.vary {
+        for value in client.get_all(name) {
+            head.headers.append(name, value.clone());
+        }
+    }
+    // As it is in the key, and not as the client wrote it.
+    if let Ok(host) = HeaderValue::from_str(event_of.host) {
+        head.headers.insert(HOST, host);
+    }
+    // What is kept is for both, and only the body is left out for `HEAD`.
+    head.method = Method::GET;
+    Ok((key, Asks::For(asking, client)))
+}
+
+/// An answer that was kept, for this client.
+fn given(kept: &Answer, client: &HeaderMap, how: &str) -> Response<Reply> {
+    let mut response = Response::new(Reply::own(Full::new(kept.body.clone())));
+    *response.status_mut() = kept.status;
+    *response.headers_mut() = kept.headers.clone();
+    if kept.is_had(client) {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        *response.body_mut() = Reply::own(Full::default());
+        response.headers_mut().remove(CONTENT_LENGTH);
+        response.headers_mut().remove(CONTENT_TYPE);
+    }
+    let age = HeaderValue::from(kept.age().as_secs());
+    response.headers_mut().insert(AGE, age);
+    tell_cache(&mut response, how);
+    response
+}
+
+fn tell_cache(response: &mut Response<Reply>, how: &str) {
+    if let Ok(value) = HeaderValue::from_str(&format!("gatehouse; {how}")) {
+        response.headers_mut().append(CACHE_STATUS, value);
+    }
+}
+
+/// Keeps what a function answered, if it says that this may be done.
+async fn keep(
+    state: &State,
+    route: &Route,
+    rule: &config::Cache,
+    key: Key,
+    asks: Asks,
+    method: &Method,
+    mut response: Response<Reply>,
+) -> Response<Reply> {
+    let (asking, client) = match asks {
+        Asks::For(asking, client) => (asking, client),
+        Asks::Else(why) => {
+            let status = response.status();
+            let is_done = status.is_success() || status.is_redirection();
+            if !method.is_safe() && is_done {
+                state.cache.forget(key);
+            }
+            tell_cache(&mut response, &format!("fwd={why}"));
+            return response;
+        }
+    };
+    let size = response.body().size_hint().exact();
+    let is_small = size.is_some_and(|size| size <= cache::LARGEST);
+    let make = Answer::from(response.status(), response.headers(), rule.max);
+    let make = make.filter(|_| is_small);
+    let (asking, make) = match (asking, make) {
+        (Some(asking), Some(make)) => (asking, make),
+        (asking, _) => {
+            if let Some(asking) = asking {
+                asking.done();
+            }
+            tell_cache(&mut response, "fwd=miss");
+            return response;
+        }
+    };
+    let body = match response.into_body().collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(problem) => {
+            let label = format!("{}/{}", route.tenant, route.name);
+            state.metrics.cut_off(&label);
+            let mut response = failed();
+            let reason = Reason(format!("the answer broke off: {problem}"));
+            response.extensions_mut().insert(reason);
+            return response;
+        }
+    };
+    let kept = Arc::new(make(body));
+    asking.keep(&route.tenant, kept.clone());
+    given(&kept, &client, "fwd=miss; stored")
 }
 
 fn misfitting((status, word, text): Misfit) -> Response<Reply> {

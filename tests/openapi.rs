@@ -328,8 +328,8 @@ fn documents_that_are_refused() {
         ),
         (
             "x-marshalyard: { function: catalog }",
-            "x-marshalyard: { function: catalog, cache: 1m }",
-            "cache",
+            "x-marshalyard: { function: catalog, retry: 1m }",
+            "retry",
         ),
         (
             "operationId: newItem",

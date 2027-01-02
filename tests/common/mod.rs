@@ -94,6 +94,12 @@ async fn roundhouse(request: Request<Incoming>, calls: Calls) -> Reply {
             .insert("access-control-allow-credentials", yes);
         return reply;
     }
+    if last == "kept" {
+        let mut reply = answer(StatusCode::OK, "from the function");
+        let hour = HeaderValue::from_static("max-age=3600");
+        reply.headers_mut().insert("cache-control", hour);
+        return reply;
+    }
     if last == "huge" {
         return answer(StatusCode::OK, &"x".repeat(11 << 20));
     }

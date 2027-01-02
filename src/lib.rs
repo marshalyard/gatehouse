@@ -4,6 +4,7 @@
 
 mod authorizer;
 mod browser;
+mod cache;
 mod checker;
 pub mod config;
 mod forward;

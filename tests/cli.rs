@@ -126,6 +126,18 @@ async fn a_new_config_is_taken_while_it_runs() {
         assert!(metrics.contains(line), "{line}: {metrics}");
     }
 
+    // A file says nothing of new code of a function, so a reload forgets what was kept of its answers.
+    write(&ROUTES.replace("access: public", "access: public, cache: { max: 1h }"));
+    for _ in 0..2 {
+        hang_up();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = calls.all().len();
+        for _ in 0..2 {
+            assert_eq!(status("/orders/kept").await, 200);
+        }
+        assert_eq!(calls.all().len(), before + 1);
+    }
+
     let pid = child.id().to_string();
     Command::new("kill").args(["-TERM", &pid]).status().unwrap();
     assert!(child.wait().unwrap().success());

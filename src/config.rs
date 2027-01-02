@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::header::{AUTHORIZATION, COOKIE};
 use http::{HeaderName, Method, Uri};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
@@ -125,10 +126,23 @@ pub struct Route {
     pub concurrency: u32,
     /// Whether the client gets an answer as the function writes it. `timeout` is then for its start.
     pub stream: bool,
+    /// Whether answers are given again.
+    pub cache: Option<Cache>,
     /// For an operation of an API, what is checked of its requests. Its path may have parameters.
     pub operation: Option<Arc<Operation>>,
     /// If there is one, no function is called, and `to` is empty.
     pub own: Option<Own>,
+}
+
+/// Which answers of a route are given again without its function, if it allows that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cache {
+    /// The longest, whatever the function says.
+    pub max: Duration,
+    /// In lowercase: the only headers of a client that the function gets.
+    pub vary: Vec<HeaderName>,
+    /// Which version of the function signalbox knows, so that a new one begins anew.
+    pub version: Option<u64>,
 }
 
 /// What a request becomes that is answered later.
@@ -397,6 +411,15 @@ struct RouteFile {
     cors: Option<CorsFile>,
     #[serde(default)]
     stream: bool,
+    cache: Option<CacheFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheFile {
+    max: String,
+    #[serde(default)]
+    vary: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -732,20 +755,30 @@ pub fn read_item(
         defaults: *defaults,
     };
     check.short_name("name", name);
+    // Not written by the tenant: which version there is of each function.
+    let mut spec = spec.clone();
+    let versions = spec
+        .as_object_mut()
+        .and_then(|spec| spec.remove("versions"));
     let mut routes = Vec::new();
     match kind {
         Kind::Route => {
-            let raw: RouteFile = serde_json::from_value(spec.clone()).map_err(|p| p.to_string())?;
+            let raw: RouteFile = serde_json::from_value(spec).map_err(|p| p.to_string())?;
             let (route, _) = shared.written(&mut check, "route", name, raw);
             routes.push(route);
         }
         Kind::Api => {
-            let raw: ApiFile = serde_json::from_value(spec.clone()).map_err(|p| p.to_string())?;
+            let raw: ApiFile = serde_json::from_value(spec).map_err(|p| p.to_string())?;
             let text = raw.spec.clone();
             routes = shared.api(&mut check, "api", name, &raw, &text, &mut Vec::new());
             for route in &mut routes {
                 route.item = format!("apis.{name}");
             }
+        }
+    }
+    for route in &mut routes {
+        if let (Some(cache), Some(versions)) = (&mut route.cache, &versions) {
+            cache.version = versions[&route.to].as_u64();
         }
     }
     check.finish(routes).map_err(|errors| errors.to_string())
@@ -1003,6 +1036,7 @@ impl Shared<'_> {
             timeout: self.defaults.timeout,
             concurrency: self.defaults.concurrency,
             stream: false,
+            cache: None,
             operation: None,
             own: Some(Own::Unavailable),
         })
@@ -1055,6 +1089,16 @@ impl Shared<'_> {
         if !self.owns(&host) {
             check.fail(&format!("{at}.host"), "is not a host of this tenant");
         }
+        let is_other = raw.stream || event.is_some();
+        let cache = raw.cache.map(|raw| {
+            let open = matches!(access, Access::Public | Access::Function);
+            if is_other || !open {
+                let problem =
+                    "is only for routes that anyone may call, without `stream` or `event`";
+                check.fail(&format!("{at}.cache"), problem);
+            }
+            cache(check, at, raw)
+        });
         let methods = raw.methods.map(|methods| methods_of(check, at, methods));
         // Whoever only looks at an address makes no event.
         let methods = methods.or_else(|| event.is_some().then(|| vec![Method::POST]));
@@ -1093,6 +1137,7 @@ impl Shared<'_> {
             timeout,
             concurrency,
             stream: raw.stream,
+            cache,
             operation: None,
             own: None,
         }
@@ -1247,6 +1292,43 @@ fn cors(check: &mut Check, at: &str, raw: CorsFile) -> Cors {
         headers: raw.headers,
         credentials: raw.credentials,
         max_age,
+    }
+}
+
+/// The longest that an answer may be kept.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn cache(check: &mut Check, at: &str, raw: CacheFile) -> Cache {
+    let field = format!("{at}.cache.max");
+    let max = check.value(&field, Some(raw.max), Duration::ZERO, duration);
+    if max.is_zero() || max > DAY {
+        check.fail(&field, "must be longer than zero, and at most a day");
+    }
+    let field = format!("{at}.cache.vary");
+    if raw.vary.len() > 16 {
+        check.fail(&field, "takes at most 16");
+    }
+    let vary = raw.vary.iter().filter_map(|name| {
+        let found = name.parse::<HeaderName>().ok();
+        let found = found.filter(|name| forward::passed_on(name.as_str()));
+        if found.is_none() {
+            check.fail(
+                &field,
+                &format!("`{name}` is not a header that a function gets"),
+            );
+        }
+        // Each person would have an answer of their own here, and one mistake is enough to mix them.
+        if found == Some(AUTHORIZATION) || found == Some(COOKIE) {
+            let problem = format!("`{name}` is about a person, and their answers are not kept");
+            check.fail(&field, &problem);
+        }
+        found
+    });
+    let vary = vary.collect();
+    Cache {
+        max,
+        vary,
+        version: None,
     }
 }
 

@@ -308,3 +308,52 @@ fn an_event_has_no_answer_to_stream() {
     let problems = with_route(event).unwrap_err();
     assert!(problems.contains("a.stream: "), "{problems}");
 }
+
+#[test]
+fn a_route_may_have_a_cache() {
+    let config = with_route(&format!(
+        "{GOOD}, cache: {{ max: 5m, vary: [Accept-Language] }}"
+    ));
+    let cache = config.unwrap().routes[0].cache.clone().unwrap();
+    assert_eq!(cache.max.as_secs(), 300);
+    assert_eq!(cache.vary, ["accept-language"]);
+    for (route, said) in [
+        (format!("{GOOD}, cache: {{}}"), "max"),
+        (format!("{GOOD}, cache: {{ max: 0s }}"), "a.cache.max: "),
+        (format!("{GOOD}, cache: {{ max: 25h }}"), "a.cache.max: "),
+        (
+            format!("{GOOD}, cache: {{ max: 5m, vary: [Cookie] }}"),
+            "a person",
+        ),
+        (
+            format!("{GOOD}, cache: {{ max: 5m, vary: [authorization] }}"),
+            "a person",
+        ),
+        (
+            format!("{GOOD}, cache: {{ max: 5m, vary: [x-forwarded-host] }}"),
+            "not a header",
+        ),
+        (
+            format!("{GOOD}, cache: {{ max: 5m, vary: [connection] }}"),
+            "not a header",
+        ),
+        (
+            format!("{GOOD}, cache: {{ max: 5m, vary: ['a b'] }}"),
+            "not a header",
+        ),
+        (
+            format!("{GOOD}, cache: {{ max: 5m }}, stream: true"),
+            "a.cache: ",
+        ),
+        (format!("{GOOD}, versions: {{ f: 1 }}"), "versions"),
+        (
+            "host: shop.example, path: /a, to: f, cache: { max: 5m }, \
+             access: { authorizer: { function: g, identity: [x-key] } }"
+                .into(),
+            "a.cache: ",
+        ),
+    ] {
+        let problems = with_route(&route).unwrap_err();
+        assert!(problems.contains(said), "{route}: {problems}");
+    }
+}

@@ -21,7 +21,7 @@ const MOST_OPERATIONS: usize = 500;
 const MOST_SCHEMAS: usize = 100_000;
 
 /// What `x-marshalyard` may say about operations.
-const SAYS: [&str; 7] = [
+const SAYS: [&str; 8] = [
     "function",
     "access",
     "timeout",
@@ -29,6 +29,7 @@ const SAYS: [&str; 7] = [
     "concurrency",
     "cors",
     "stream",
+    "cache",
 ];
 
 /// What is checked of a request for one operation.

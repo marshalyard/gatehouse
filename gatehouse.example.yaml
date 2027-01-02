@@ -49,6 +49,9 @@ tenants:
         # allow_from: [203.0.113.0/24]     # only these addresses, on top of `access`
         # rate: { per_client: 5/s }
         # stream: true                     # the client gets the answer as the function writes it
+        # cache:                           # answers are given again, if `Cache-Control` of the function allows it
+        #   max: 5m
+        #   vary: [accept-language]        # the only headers of a client that the function gets then
         # cors:                            # which pages of other addresses may use it
         #   origins: ['https://shop.example']
         #   headers: [content-type, authorization]

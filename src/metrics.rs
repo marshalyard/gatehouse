@@ -21,6 +21,7 @@ struct Route {
     limited: u64,
     cut_off: u64,
     asked: u64,
+    cached: u64,
     bytes_in: u64,
     bytes_out: u64,
 }
@@ -87,6 +88,10 @@ impl Metrics {
         self.all().routes.entry(route.into()).or_default().asked += 1;
     }
 
+    pub fn cached(&self, route: &str) {
+        self.all().routes.entry(route.into()).or_default().cached += 1;
+    }
+
     /// `status` is `None` when the client left before there was one.
     pub fn ended(
         &self,
@@ -113,7 +118,7 @@ impl Metrics {
         route.bytes_out += bytes_out;
     }
 
-    pub fn render(&self, guard: Option<&Guard>) -> String {
+    pub fn render(&self, guard: Option<&Guard>, cache: usize) -> String {
         let all = self.all();
         let mut text = Text::default();
         let label = |route: &str| format!("route=\"{route}\"");
@@ -147,7 +152,7 @@ impl Metrics {
             text.sample(count, &label(name), route.count);
         }
         type Of = fn(&Route) -> u64;
-        let simple: [(&str, &str, &str, Of); 5] = [
+        let simple: [(&str, &str, &str, Of); 6] = [
             (
                 "gatehouse_requests_running",
                 "gauge",
@@ -178,6 +183,12 @@ impl Metrics {
                 "Times that an authorizer was asked.",
                 |r| r.asked,
             ),
+            (
+                "gatehouse_cached_total",
+                "counter",
+                "Answers that were given again, without the function.",
+                |r| r.cached,
+            ),
         ];
         for (metric, kind, help, of) in simple {
             text.head(metric, kind, help);
@@ -192,6 +203,12 @@ impl Metrics {
                 text.sample("gatehouse_bytes_total", &labels, bytes);
             }
         }
+        text.head(
+            "gatehouse_cache_bytes",
+            "gauge",
+            "What the answers that are kept take.",
+        );
+        text.sample("gatehouse_cache_bytes", "", cache as u64);
         text.head(
             "gatehouse_unrouted_total",
             "counter",

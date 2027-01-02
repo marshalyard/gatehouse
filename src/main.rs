@@ -178,7 +178,10 @@ async fn serve(path: &str, mut config: Config) -> Result<(), String> {
                             // Reads all documents again, which may take a moment.
                             let _ = tokio::task::spawn_blocking(move || served.rebase(config)).await;
                         }
-                        None => state.reload(config.clone()),
+                        None => {
+                            state.reload(config.clone());
+                            state.forget();
+                        }
                     }
                     state.reloaded(how);
                     info!("reloaded {path}");

@@ -24,6 +24,7 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
 - **Many routes at once** come from an OpenAPI document: see [below](#from-an-openapi-document).
 - **For a webhook,** a route can take `event` in place of `to`: see [below](#answered-later).
 - **For text that a function writes as it goes,** there is `stream: true`: see [below](#bit-by-bit).
+- **For pages that many ask for,** there is `cache: { max: 5m }`: see [below](#a-cache).
 - **An authorizer** decides instead, with `access: { authorizer: { function: check-session } }`: see below.
 - **Users of an application** are let in by their tokens, with `access: { jwt: { issuer: …, audience: … } }`: see below.
 - **Rates:** by default a client may ask a route 20 times a second, and all together 200 times. A client is an IPv4
@@ -63,7 +64,7 @@ paths:
 ```
 
 - **Each operation is a route** named `<api>.<operationId>`, such as `catalog.getItem`. `x-marshalyard` takes
-  `function`, `access`, `timeout`, `rate`, `concurrency`, `cors` and `stream`; at the top of the document all but `access`, for
+  `function`, `access`, `timeout`, `rate`, `concurrency`, `cors`, `stream` and `cache`; at the top of the document all but `access`, for
   every operation.
 - **Checked:** parameters in the path, query and headers, that a required body is there, its type, and a JSON body
   against its `schema`. Answers are not checked.
@@ -221,6 +222,29 @@ server-sent events, text from a language model, or a large download. roundhouse 
 - **At once:** 32 requests of a tenant to routes that stream, besides the other limits. A stream keeps its place until it ends.
 - A client that reads slowly slows the function down.
 - If gatehouse stops, streams end early. A browser's `EventSource` connects again by itself.
+
+## A cache
+
+```yaml
+page: { host: shop.example, path: /page, to: page, access: public, cache: { max: 5m, vary: [accept-language] } }
+```
+
+An answer is given again, without the function, for as long as the function says with `Cache-Control: max-age=60`, or `s-maxage`,
+and at most for `max`. Without that nothing is kept. Only routes that anyone may call can have a cache.
+
+- **On such a route the function gets no header of the client, but for those in `vary`,** nor the client's address. What
+  could change the answer is in the key of the cache, or does not arrive, so nobody can have a wrong answer kept for others. The key
+  is the route, `http` or `https`, the host, the path, the whole query, and the headers in `vary`.
+- **A request with `Authorization`, `Cookie` or a body** is passed on as it is, and its answer is not kept.
+- **Not kept either:** an answer with `Set-Cookie`, `private`, `no-store`, `no-cache` or `Vary: *`, one over 1 MiB, and every status but 200,
+  204, 301, 308, 404 and 410.
+- **One asks for all:** if many want an answer that is not there, one request goes to the function and the others wait.
+- **Forgotten** is what was kept of an address once another method than `GET`, `HEAD` or `OPTIONS` succeeded there, all of a
+  function once signalbox says that there is a new version, and everything if the config file is read again.
+- **Memory:** 16 MiB for each tenant and 64 MiB in all. What was not used for longest goes first.
+- `If-None-Match` gets `304`. What a client says with `Cache-Control` changes nothing, or anyone could have the function called.
+- `Cache-Status` says what happened: `gatehouse; hit; ttl=42`, or `fwd=` and why the function was asked: `miss`, `bypass` or `method`.
+  `gatehouse_cached_total` counts for each route, and `gatehouse_cache_bytes` is what the cache takes.
 
 ## What a client gets
 
