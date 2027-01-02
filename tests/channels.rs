@@ -58,6 +58,15 @@ tenants:
 
 impl Yard {
     async fn new() -> Self {
+        Self::with("").await
+    }
+
+    async fn behind_a_proxy() -> Self {
+        Self::with(", behind: ['127.0.0.0/8']").await
+    }
+
+    /// With this in `server`, too.
+    async fn with(more: &str) -> Self {
         let folders = [TempDir::new().unwrap(), TempDir::new().unwrap()];
         let (storage, keys) = (folders[0].path(), folders[1].path());
         let mut stationmaster =
@@ -73,7 +82,7 @@ impl Yard {
             stationmaster.identity.key.public(),
         );
         let (url, calls) = start_roundhouse().await;
-        let server = format!(", allow_internal: ['{}']", provider.origin());
+        let server = format!(", allow_internal: ['{}']{more}", provider.origin());
         let text = format!("{rest}{}", routes(&provider.issuer.to_string(), "public"));
         let gate = run(config(&url, &server, &text), calls).await;
         stationmaster.settled().await;
@@ -354,6 +363,19 @@ async fn one_client_has_only_so_many_places() {
     all.pop();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(more().await, "HTTP/1.1 200");
+}
+
+/// They are counted by client, so that one cannot take what others need.
+#[tokio::test]
+async fn the_places_of_one_client_are_not_those_of_another() {
+    let yard = Yard::behind_a_proxy().await;
+    let from = |address: &str| format!("x-forwarded-for: {address}\r\n");
+    let mut all = Vec::new();
+    for _ in 0..10 {
+        all.push(Listener::new(&yard, "shop.example", "/news", &from("203.0.113.1")).await);
+    }
+    // It waits for the answer `200`.
+    Listener::new(&yard, "shop.example", "/news", &from("203.0.113.2")).await;
 }
 
 #[tokio::test]

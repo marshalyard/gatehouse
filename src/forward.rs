@@ -57,7 +57,7 @@ fn remove_connection(headers: &mut HeaderMap) {
 }
 
 /// `gone` gets each name with `-` in place of `_`, as many web frameworks cannot tell them apart.
-fn remove(headers: &mut HeaderMap, gone: impl Fn(&str) -> bool) {
+pub fn remove(headers: &mut HeaderMap, gone: impl Fn(&str) -> bool) {
     let names: Vec<HeaderName> = headers
         .keys()
         .filter(|name| gone(&name.as_str().replace('_', "-")))

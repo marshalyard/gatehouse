@@ -27,13 +27,15 @@ hosts:
   shop.example: { tenant: shop }  # a name has one tenant
 tenants:
   shop:
+    # keys:                       # for programs of others, on routes with `access: key`
+    #   acme: { sha256: "…", rate: 1000/h }   # the hash of what it sends in X-Api-Key
     routes:
       orders:
         host: shop.example
         path: /orders/*           # exact, or ends in /*
         methods: [GET, POST]      # all, if left out
         to: orders-api            # a function of this tenant
-        access: public            # has to be written: public, function, stationmaster, an authorizer or jwt
+        access: public            # has to be written: public, function, stationmaster, key, an authorizer or jwt
         # access:                          # a function of this tenant decides who may call
         #   authorizer:
         #     function: check-session

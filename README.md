@@ -5,8 +5,9 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 The API gateway: it gives a function a public address. Its
 [design](https://marshalyard.github.io/docs/design/gatehouse.html) says where it is going.
 
-**So far (steps 1 to 7a, without TLS):** routes from a config file, an OpenAPI document or signalbox, open to anyone, to
-whom stationmaster's policies let, or to whom a function of the tenant lets. A function gets each request as an event, as
+**So far (steps 1 to 13, without TLS):** routes from a config file, an OpenAPI document or signalbox, open to anyone, to
+whom stationmaster's policies let, to whom a function of the tenant lets, to users of an application, or to programs
+with a key. A function gets each request as an event, as
 it does from pointsman, and a route can also answer at once and leave the rest to pointsman.
 
 ## Use
@@ -28,6 +29,7 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
 - **For pages that many ask for,** there is `cache: { max: 5m }`: see [below](#a-cache).
 - **An authorizer** decides instead, with `access: { authorizer: { function: check-session } }`: see below.
 - **Users of an application** are let in by their tokens, with `access: { jwt: { issuer: …, audience: … } }`: see below.
+- **Programs of others** are let in by a key that the tenant gave them, with `access: key`: see [below](#api-keys).
 - **Rates:** by default a client may ask a route 20 times a second, and all together 200 times. A client is an IPv4
   address, or the first 64 bits of an IPv6 one. Behind a proxy that is not in `server.behind`, everyone is one client.
 - **`allow_from`** limits a route to addresses, and **`cors`** says which pages of other addresses may use it;
@@ -134,7 +136,7 @@ with retries.
 
 ## With signalbox
 
-With a `signalbox` section, hosts, routes and APIs come from signalbox while gatehouse runs, and `hosts` and `tenants`
+With a `signalbox` section, hosts, routes, APIs and keys come from signalbox while gatehouse runs, and `hosts` and `tenants`
 in the file are an error. `domain` and `defaults` stay in the file.
 
 ```yaml
@@ -195,6 +197,29 @@ gets the token too, if it wants to know more.
 - **A user who signs out** keeps access until the token ends, as gatehouse does not ask the issuer. So tokens should be short.
 - **The issuer has to be on the public internet, with TLS.** An operator can allow others with `server.allow_internal`, such as
   `['http://login:8080']`. A change of that needs a restart.
+
+## API keys
+
+```yaml
+tenants:
+  shop:
+    keys:
+      acme:
+        sha256: 5d41…       # of the key; gatehouse never has the key itself
+        rate: 1000/h        # of all its requests, on any route; no limit of its own if left out
+    routes:
+      partner: { host: shop.example, path: /partner/*, to: partner-api, access: key }
+```
+
+Any key of the tenant opens any of its routes with `access: key`. A program sends it in `X-Api-Key`, and the function
+reads its name, here `acme`, in `ce-apikey`. The header itself goes no further. An event gets the name too.
+
+- **Make a key** of at least 32 random bytes, such as with `openssl rand -hex 32`, and its hash, which is what
+  `printf %s "$KEY" | shasum -a 256` prints first. One that a person thought of can be guessed from its hash.
+- **To change a key,** add one with another name, give it to the program, and remove the old one once nobody uses it. It counts at
+  once, and what is running then goes on to its end.
+- **Answers:** `401` without one key that is known, and `429` with `Retry-After` past the key's rate.
+- **Not for browsers:** everyone who sees the page has the key. So it goes with neither `channel` nor `cache`.
 
 ## Bodies
 

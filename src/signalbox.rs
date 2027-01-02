@@ -1,4 +1,4 @@
-//! Takes hosts, routes and APIs from signalbox, one item at a time. telegraph holds a copy on disk and
+//! Takes hosts, routes, APIs and keys from signalbox, one item at a time. telegraph holds a copy on disk and
 //! tells signalbox what became of each.
 //!
 //! An API's document is first read by another process, which may take only so long. Whatever a tenant
@@ -24,7 +24,9 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::{timeout, Instant};
 
-use crate::config::{clashing, is_host, read_item, Around, Config, Defaults, Kind, Route};
+use crate::config::{
+    clashing, is_host, read_item, read_key, same_key, Around, Config, Defaults, Key, Kind, Route,
+};
 use crate::server::State;
 
 /// How many documents are checked at once. Each tenant has one of these at most.
@@ -62,6 +64,7 @@ pub async fn follow(
         state: state.clone(),
         hosts: BTreeMap::new(),
         items: BTreeMap::new(),
+        keys: BTreeMap::new(),
         known: false,
     })));
     let (known, is_known) = watch::channel(false);
@@ -112,6 +115,8 @@ struct Table {
     /// The names that were given to a tenant.
     hosts: BTreeMap<String, String>,
     items: BTreeMap<Id, Held>,
+    /// Each with its tenant and its hash.
+    keys: BTreeMap<Id, (String, String, Key)>,
     /// Whether all is there, so that it can be served.
     known: bool,
 }
@@ -188,6 +193,10 @@ impl Table {
             let own = own.filter(|route| self.owner(&route.host) == Some(&held.tenant));
             config.routes.extend(own.cloned());
         }
+        for (tenant, hash, key) in self.keys.values() {
+            let own = config.keys.entry(tenant.clone()).or_default();
+            own.insert(hash.clone(), key.clone());
+        }
         self.state.reload(config);
     }
 }
@@ -261,6 +270,28 @@ impl Told {
         table.hosts.insert(host.into(), spec.tenant);
         table.publish();
         drop(table);
+        self.changed();
+        Ok(Progress::Done)
+    }
+
+    fn key(&mut self, item: &Item) -> Result<Progress, String> {
+        let id = &item.id;
+        let (tenant, name) = parts(id, "key").ok_or("its name does not say what it is")?;
+        tenant::check_name(tenant).map_err(|problem| format!("tenant: {problem}"))?;
+        let (hash, key) = read_key(name, &item.spec)?;
+        let mut table = self.served.table();
+        let mut others = table.keys.iter().filter(|(other, _)| *other != id);
+        let same = others.find(|(_, (owner, other, _))| owner == tenant && *other == hash);
+        if let Some((_, (_, _, other))) = same {
+            let problem = same_key(&other.name);
+            drop(table);
+            self.kept_out.insert(id.clone());
+            return Err(problem);
+        }
+        table.keys.insert(id.clone(), (tenant.into(), hash, key));
+        table.publish();
+        drop(table);
+        self.kept_out.remove(id);
         self.changed();
         Ok(Progress::Done)
     }
@@ -369,6 +400,7 @@ impl Apply for Told {
         let result = match kind_of(&item.id) {
             Some(kind) => self.item(kind, item).await,
             None if item.id.kind == "host" => self.host(item),
+            None if item.id.kind == "key" => self.key(item),
             None => Err(format!("this gatehouse knows no `{}`", item.id.kind)),
         };
         result.map_err(short)
@@ -380,6 +412,7 @@ impl Apply for Told {
         self.again.remove(id);
         let mut table = self.served.table();
         table.items.remove(id);
+        table.keys.remove(id);
         if let Some((_, host)) = parts(id, "host") {
             table.hosts.remove(host);
         }

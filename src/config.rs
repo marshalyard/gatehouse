@@ -22,6 +22,7 @@ use telegraph::config::{
 use telegraph::guard::Settings;
 use telegraph::issuer::Issuer;
 use telegraph::outside::Origin;
+use telegraph::secret;
 
 use crate::jwt::Jwt;
 use crate::openapi::{Document, Operation};
@@ -34,6 +35,7 @@ pub struct Config {
     /// Who keeps what is answered later. Without it, no route can do that.
     pub pointsman: Option<Uri>,
     pub routes: Vec<Route>,
+    pub keys: Keys,
     /// What documents of APIs only describe, for `check`.
     pub notes: Vec<String>,
     /// The names that are served, each with its tenant.
@@ -52,6 +54,17 @@ pub struct Config {
     pub logbook: Option<Logbook>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
+}
+
+/// The keys of each tenant, by the hash of their secret.
+pub type Keys = BTreeMap<String, BTreeMap<String, Key>>;
+
+/// What a tenant gave to a program of someone else, so that it may call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    pub name: String,
+    /// For all routes together.
+    pub rate: Option<Limit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -255,6 +268,8 @@ pub enum Access {
     Authorizer(Authorizer),
     /// Users of an application, by their tokens.
     Jwt(Jwt),
+    /// Programs that have a key of the tenant.
+    Key,
 }
 
 impl Access {
@@ -265,6 +280,7 @@ impl Access {
             Self::Stationmaster => "stationmaster".into(),
             Self::Authorizer(authorizer) => format!("authorizer {}", authorizer.function),
             Self::Jwt(jwt) => format!("jwt {}", jwt.issuer),
+            Self::Key => "key".into(),
         }
     }
 }
@@ -410,9 +426,18 @@ struct HostFile {
 #[serde(deny_unknown_fields)]
 struct TenantFile {
     #[serde(default)]
+    keys: BTreeMap<String, KeyFile>,
+    #[serde(default)]
     routes: BTreeMap<String, RouteFile>,
     #[serde(default)]
     apis: BTreeMap<String, ApiFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyFile {
+    sha256: String,
+    rate: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -666,8 +691,12 @@ pub fn load_over(
     let mut routes: Vec<Route> = Vec::new();
     let mut notes = Vec::new();
     let mut problems = Vec::new();
+    let mut keys = Keys::new();
     for (tenant, file) in file.tenants {
         check.short_name(&format!("tenants.{tenant}"), &tenant);
+        let before = previous.and_then(|previous| previous.keys.get(&tenant));
+        let own = keys_of(&tenant, file.keys, env, before, &mut problems);
+        keys.insert(tenant.clone(), own);
         let shared = Shared {
             tenant: &tenant,
             hosts: &hosts,
@@ -720,6 +749,7 @@ pub fn load_over(
         roundhouse: Roundhouse { url, token },
         pointsman,
         routes,
+        keys,
         notes,
         tracing,
         hosts: names,
@@ -739,6 +769,70 @@ pub fn load_over(
     let config = check.finish(config).map_err(wrong)?;
     let config = config.ok_or_else(|| Errors(vec!["roundhouse.url: is missing".into()]))?;
     Ok(Loaded { config, problems })
+}
+
+/// The keys of a tenant. One with a mistake stays as it was `before`.
+fn keys_of(
+    tenant: &str,
+    file: BTreeMap<String, KeyFile>,
+    env: &dyn Fn(&str) -> Option<String>,
+    before: Option<&BTreeMap<String, Key>>,
+    problems: &mut Vec<String>,
+) -> BTreeMap<String, Key> {
+    let mut keys: BTreeMap<String, Key> = BTreeMap::new();
+    let mut wrong = Vec::new();
+    for (name, raw) in file {
+        let mut check = Check::new(env);
+        let at = format!("tenants.{tenant}.keys.{name}");
+        let (hash, key) = key(&mut check, &at, &name, raw);
+        if let Some(other) = keys.get(&hash) {
+            check.fail(&at, &same_key(&other.name));
+        }
+        match check.finish(()) {
+            Ok(()) => {
+                keys.insert(hash, key);
+            }
+            Err(mut errors) => {
+                problems.append(&mut errors.0);
+                wrong.push(name);
+            }
+        }
+    }
+    for (hash, key) in before.into_iter().flatten() {
+        if wrong.contains(&key.name) {
+            keys.entry(hash.clone()).or_insert_with(|| key.clone());
+        }
+    }
+    keys
+}
+
+pub(crate) fn same_key(other: &str) -> String {
+    format!("is the same key as `{other}`")
+}
+
+/// The hash of a key, and what belongs to it.
+fn key(check: &mut Check, at: &str, name: &str, raw: KeyFile) -> (String, Key) {
+    check.short_name(at, name);
+    if !secret::is_hash(&raw.sha256) {
+        let problem = "must be the SHA-256 of a key, as 64 lowercase hexadecimal digits";
+        check.fail(&format!("{at}.sha256"), problem);
+    }
+    let rate = raw.rate.and_then(|text| {
+        let found = limit(&text);
+        let found = found.map_err(|problem| check.fail(&format!("{at}.rate"), &problem));
+        found.ok()
+    });
+    let name = name.to_string();
+    (raw.sha256, Key { name, rate })
+}
+
+/// A key that signalbox sent.
+pub fn read_key(name: &str, spec: &Value) -> Result<(String, Key), String> {
+    let nothing = |_: &str| None;
+    let mut check = Check::new(&nothing);
+    let raw = KeyFile::deserialize(spec).map_err(|problem| problem.to_string())?;
+    let key = key(&mut check, "key", name, raw);
+    check.finish(key).map_err(|errors| errors.to_string())
 }
 
 /// The components that a route may need and whether they are there, and what the operator allows.
@@ -911,6 +1005,7 @@ fn access(check: &mut Check, at: &str, raw: Option<AccessFile>, around: &Around)
         Some(AccessFile::Word(word)) => match word.as_str() {
             "public" => return Access::Public,
             "function" => return Access::Function,
+            "key" => return Access::Key,
             "stationmaster" => {
                 if !around.stationmaster {
                     check.fail(&field, "needs the `stationmaster` section");
@@ -934,7 +1029,8 @@ fn access(check: &mut Check, at: &str, raw: Option<AccessFile>, around: &Around)
         Some(AccessFile::Map(_)) => "is not one of these",
         None => "is missing",
     };
-    let choices = "`public`, `function`, `stationmaster`, `{ authorizer: … }` or `{ jwt: … }`";
+    let choices =
+        "`public`, `function`, `stationmaster`, `key`, `{ authorizer: … }` or `{ jwt: … }`";
     check.fail(&field, &format!("{problem}; write {choices}"));
     Access::Stationmaster
 }
@@ -1411,6 +1507,10 @@ fn channel(check: &mut Check, at: &str, word: &str, access: &Access, around: &Ar
     if !around.stationmaster {
         // Without it nobody could say who sends the events.
         check.fail(&field, "needs the `stationmaster` section");
+    }
+    if *access == Access::Key {
+        // A browser cannot send it there, and who listens would go on after the key is gone.
+        check.fail(&field, "does not go with `access: key`");
     }
     match word {
         "all" => Channel::All,

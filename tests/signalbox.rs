@@ -817,3 +817,53 @@ async fn who_listens_goes_on_until_the_route_itself_changes() {
     let length = end.expect("it goes on").unwrap();
     assert_eq!(&got[..length], b"0\r\n\r\n");
 }
+
+#[tokio::test]
+async fn keys_come_and_go_while_it_runs() {
+    use telegraph::secret::hash;
+    let mut yard = Yard::new().await;
+    yard.host("shop.example", "shop").await;
+    let route = json!({ "host": "shop.example", "path": "/p", "to": "web", "access": "key" });
+    yard.route("shop", "partner", route).await;
+    async fn status(yard: &Yard, key: &str) -> u16 {
+        let headers = format!("x-api-key: {key}\r\n");
+        let address = &yard.gate().address;
+        let got = send(address, "GET", "/p", "shop.example", &headers, "").await;
+        got.status
+    }
+    assert_eq!(status(&yard, "one").await, 401);
+    let spec = json!({ "sha256": hash("one"), "rate": "100/s" });
+    yard.set("key", "gatehouse:shop:key/acme", spec.clone())
+        .await;
+    assert_eq!(yard.refused(), "");
+    assert_eq!(status(&yard, "one").await, 200);
+    let seen = yard.gate().calls.last();
+    assert_eq!(seen.header("ce-apikey"), Some("acme"));
+
+    // Who it is would otherwise be a matter of chance.
+    yard.set("key", "gatehouse:shop:key/zoo", spec.clone())
+        .await;
+    assert!(yard.refused().contains("is the same key as `acme`"));
+    // Another tenant may have it, which does not reach this one.
+    yard.set("key", "gatehouse:bank:key/b", spec.clone()).await;
+    assert!(!yard.refused().contains("bank"), "{}", yard.refused());
+
+    // What is wrong changes nothing.
+    yard.set("key", "gatehouse:shop:key/acme", json!({ "sha256": "one" }))
+        .await;
+    assert!(yard.refused().contains("must be the SHA-256"));
+    assert_eq!(status(&yard, "one").await, 200);
+
+    yard.remove("key", "gatehouse:shop:key/zoo").await;
+    yard.remove("key", "gatehouse:shop:key/acme").await;
+    assert_eq!(status(&yard, "one").await, 401);
+
+    // One that was kept out gets its turn once the other is gone.
+    yard.set("key", "gatehouse:shop:key/a", spec.clone()).await;
+    yard.set("key", "gatehouse:shop:key/b", spec).await;
+    assert!(yard.refused().contains("is the same key as `a`"));
+    yard.remove("key", "gatehouse:shop:key/a").await;
+    until("the other is taken", || yard.refused().is_empty()).await;
+    assert_eq!(status(&yard, "one").await, 200);
+    assert_eq!(yard.gate().calls.last().header("ce-apikey"), Some("b"));
+}

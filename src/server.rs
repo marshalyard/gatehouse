@@ -30,6 +30,7 @@ use telegraph::identity::{self, Identity, Name, SHORT};
 use telegraph::issuer::Refused;
 use telegraph::live::Live;
 use telegraph::log;
+use telegraph::secret;
 use telegraph::server::{answer, operate, serve, Peer};
 use telegraph::tenant::DEFAULT;
 use telegraph::trace::{Active, Kind, Tracer};
@@ -82,6 +83,8 @@ type Problem = Box<dyn std::error::Error + Send + Sync>;
 /// A body on its way to roundhouse: the client's, or none.
 type Sent = Box<dyn Body<Data = Bytes, Error = Problem> + Send + Unpin>;
 
+/// Where a program sends its key.
+const API_KEY: &str = "x-api-key";
 /// The most lines about one route in a minute, so that strangers cannot fill its tenant's log.
 const LINES: u32 = 60;
 
@@ -667,6 +670,21 @@ async fn on_route(
             return response;
         }
     };
+    let key = match &route.access {
+        Access::Key => match key_of(state, config, route, &label, &head.headers) {
+            Ok(key) => Some(key),
+            Err(response) => {
+                let mut response = *response;
+                say(state, &about, trace, &event, &response);
+                response.body_mut().record = Some(record);
+                return response;
+            }
+        },
+        _ => None,
+    };
+    if key.is_some() {
+        forward::remove(&mut head.headers, |name| name == API_KEY);
+    }
     let event_of = EventOf {
         route,
         host: &host,
@@ -852,6 +870,11 @@ async fn on_route(
     if let Some(caller) = &caller {
         if let Ok(value) = HeaderValue::from_str(caller.as_str()) {
             head.headers.insert("ce-caller", value);
+        }
+    }
+    if let Some(key) = key {
+        if let Ok(value) = HeaderValue::from_str(&key.name) {
+            head.headers.insert("ce-apikey", value);
         }
     }
     if let Some((by, said)) = said {
@@ -1212,6 +1235,36 @@ fn permitted(
         response
     })?;
     Ok(Some(caller))
+}
+
+/// Whose key a request has, or the answer that refuses it.
+fn key_of<'a>(
+    state: &State,
+    config: &'a Config,
+    route: &Route,
+    label: &str,
+    headers: &HeaderMap,
+) -> Result<&'a config::Key, Box<Response<Reply>>> {
+    let mut all = headers.get_all(API_KEY).iter();
+    let secret = match (all.next(), all.next()) {
+        (Some(one), None) => one.to_str().unwrap_or_default(),
+        (None, _) => return Err(no(401, "no key")),
+        _ => return Err(no(401, "more than one key")),
+    };
+    let own = config.keys.get(&route.tenant);
+    let key = own.and_then(|own| own.get(&secret::hash(secret)));
+    let key = key.ok_or_else(|| no(401, "no such key"))?;
+    if let Some(limit) = key.rate {
+        // No route's label has a space.
+        let of = format!("{} key {}", route.tenant, key.name);
+        if let Err(wait) = state.rates.take(&of, None, limit) {
+            let mut response = too_fast(state, label, wait);
+            let reason = Reason(format!("the rate of the key `{}`", key.name));
+            response.extensions_mut().insert(reason);
+            return Err(Box::new(response));
+        }
+    }
+    Ok(key)
 }
 
 /// telegraph's refusal, marked as ours.
