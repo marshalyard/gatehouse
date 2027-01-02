@@ -169,7 +169,7 @@ impl Metrics {
             (
                 "gatehouse_cut_off_total",
                 "counter",
-                "Answers that were too large or slow.",
+                "Answers that broke off, or were too large or slow.",
                 |r| r.cut_off,
             ),
             (

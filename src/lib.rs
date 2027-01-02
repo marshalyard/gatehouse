@@ -13,6 +13,7 @@ mod kept;
 mod later;
 mod metrics;
 mod openapi;
+mod passing;
 mod pattern;
 mod rate;
 mod route;

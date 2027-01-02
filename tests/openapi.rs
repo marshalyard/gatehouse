@@ -286,6 +286,16 @@ fn check_knows_the_operations_and_what_is_only_described() {
 }
 
 #[test]
+fn an_operation_may_stream_its_answers() {
+    let public = "operationId: listItems\n      x-marshalyard: { access: public";
+    let document = CATALOG.replace(public, &format!("{public}, stream: true"));
+    let config = load(&document, "", NONE).unwrap();
+    let streams = config.routes.iter().filter(|route| route.stream);
+    let names: Vec<&str> = streams.map(|route| route.name.as_str()).collect();
+    assert_eq!(names, ["catalog.listItems"]);
+}
+
+#[test]
 fn documents_that_are_refused() {
     // Each is the catalog with one thing changed.
     let cases: &[(&str, &str, &str)] = &[

@@ -294,3 +294,17 @@ fn rules_for_tokens_that_are_refused() {
     let problem = authorized(&both).unwrap_err().to_string();
     assert!(problem.contains("one of these"), "{problem}");
 }
+
+#[test]
+fn a_route_may_stream_its_answers() {
+    assert!(!with_route(GOOD).unwrap().routes[0].stream);
+    let config = with_route(&format!("{GOOD}, stream: true")).unwrap();
+    assert!(config.routes[0].stream);
+}
+
+#[test]
+fn an_event_has_no_answer_to_stream() {
+    let event = "host: shop.example, path: /a, event: { type: a.b }, access: public, stream: true";
+    let problems = with_route(event).unwrap_err();
+    assert!(problems.contains("a.stream: "), "{problems}");
+}

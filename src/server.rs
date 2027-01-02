@@ -35,7 +35,7 @@ use telegraph::tenant::DEFAULT;
 use telegraph::trace::{Active, Kind, Tracer};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant, Sleep};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use crate::authorizer::{self, Verdict};
 use crate::checker::{self, Checker};
@@ -46,6 +46,7 @@ use crate::kept::Kept;
 use crate::metrics::Metrics;
 pub use crate::metrics::Reload;
 use crate::openapi::{Misfit, Operation};
+use crate::passing::{self, Passing};
 use crate::rate::{self, Rates};
 use crate::{browser, forward, later, route};
 
@@ -56,7 +57,8 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_PAUSE: Duration = Duration::from_secs(10);
 /// How many bodies one client may be sending to one tenant.
 const UPLOADS: u32 = 32;
-const MAX_ANSWER: u64 = 10 << 20;
+/// How many requests of one tenant may be at routes that stream.
+const STREAMS: u32 = 32;
 /// How long roundhouse is tried again, as when it restarts.
 const REACH: Duration = Duration::from_secs(3);
 
@@ -64,6 +66,8 @@ const TRACE: HeaderName = HeaderName::from_static("gatehouse-trace");
 const REFUSED: HeaderName = HeaderName::from_static("gatehouse-refused");
 const ROUNDHOUSE_REFUSED: HeaderName = HeaderName::from_static("roundhouse-refused");
 const ROUNDHOUSE_TOKEN: HeaderName = HeaderName::from_static("roundhouse-token");
+/// How the answer of a function is wanted: as it is written, or else once it has ended well.
+const ROUNDHOUSE_ANSWER: HeaderName = HeaderName::from_static("roundhouse-answer");
 const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 
 type Problem = Box<dyn std::error::Error + Send + Sync>;
@@ -94,6 +98,8 @@ pub struct State {
     /// Requests whose body is not there yet. They have no place among those that run.
     arriving: Arc<Running>,
     held: Held,
+    /// Becomes true when gatehouse stops. Streams would keep it waiting.
+    stopping: watch::Sender<bool>,
 }
 
 impl State {
@@ -169,6 +175,7 @@ impl Server {
                 issuers,
                 arriving: Arc::default(),
                 held: Held::default(),
+                stopping: watch::Sender::new(false),
             }),
         })
     }
@@ -193,7 +200,7 @@ impl Server {
     }
 
     /// Accepts connections until `stop` completes, then returns once the requests already in
-    /// progress have been answered. Health and metrics are answered until then too.
+    /// progress have been answered. Streams are ended. Health and metrics are answered until then too.
     pub async fn run_until(self, stop: impl Future<Output = ()>) {
         let (done, is_done) = watch::channel(false);
         let state = self.state.clone();
@@ -210,6 +217,11 @@ impl Server {
             },
         ));
         let state = self.state.clone();
+        let stopping = self.state.clone();
+        let stop = async move {
+            stop.await;
+            stopping.stopping.send_replace(true);
+        };
         serve(self.listener, CONNECTIONS, stop, move |request| {
             let state = state.clone();
             async move { respond(state, request).await }
@@ -432,18 +444,21 @@ async fn on_route(
         preflight,
     } = asked;
     state.metrics.started(&label);
+    let event = log::call_id();
+    let trace = traceparent.split('-').nth(1).unwrap_or_default();
+    let about = format!("gatehouse:{}:route/{}", route.tenant, route.name);
     let mut record = Record {
         state: state.clone(),
         label: label.clone(),
+        about: about.clone(),
+        trace: trace.to_string(),
+        event: event.clone(),
         status: None,
         started: Instant::now(),
         received: 0,
         sent: 0,
         _places: Vec::new(),
     };
-    let event = log::call_id();
-    let trace = traceparent.split('-').nth(1).unwrap_or_default();
-    let about = format!("gatehouse:{}:route/{}", route.tenant, route.name);
     let Some(peer) = head.extensions.get::<Peer>() else {
         let text = "the caller has no address";
         let mut response = refuse(StatusCode::BAD_REQUEST, "invalid", text);
@@ -652,6 +667,10 @@ async fn on_route(
         hand_over(sending, route, &head.headers, &event_id).await
     } else {
         sign(state, config, &about, &mut head.headers);
+        if route.stream {
+            let stream = HeaderValue::from_static("stream");
+            head.headers.insert(ROUNDHOUSE_ANSWER, stream);
+        }
         call(sending, route, head).await
     };
     if response.headers().contains_key(REFUSED) {
@@ -686,7 +705,7 @@ impl Upload<'_> {
         mut body: Incoming,
         received: &mut u64,
     ) -> Result<(Bytes, Room), Option<BodyProblem>> {
-        let wanted = [
+        let wanted = vec![
             (format!("{}/{}", self.tenant, self.client), UPLOADS),
             (format!("{}/", self.tenant), self.max),
             (String::new(), self.max.saturating_mul(2)),
@@ -853,15 +872,20 @@ fn signed(state: &State, about: &str, to: &str) -> Option<(HeaderName, HeaderVal
 
 /// A line about the route, with the trace that its answer names.
 fn say(state: &State, about: &str, trace: &str, event: &str, response: &Response<Reply>) {
-    let Some(left_out) = state.lines.another(about) else {
-        return;
-    };
     let word = response.headers().get(REFUSED);
     let word = word.and_then(|word| word.to_str().ok()).unwrap_or_default();
     let mut text = format!("answered {} ({word})", response.status().as_u16());
     if let Some(Reason(reason)) = response.extensions().get::<Reason>() {
         text = format!("{text}: {reason}");
     }
+    warn(state, about, trace, event, text);
+}
+
+/// Unless there were many about this route lately.
+fn warn(state: &State, about: &str, trace: &str, event: &str, mut text: String) {
+    let Some(left_out) = state.lines.another(about) else {
+        return;
+    };
     if left_out > 0 {
         text = format!("{text}; {left_out} more like this were not written");
     }
@@ -1020,18 +1044,22 @@ async fn call(sending: Sending<'_>, route: &Route, head: http::request::Parts) -
     forward::answer(&mut parts.headers);
     let length = parts.headers.get(CONTENT_LENGTH);
     let length = length.and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
-    if length.is_some_and(|length| length > MAX_ANSWER) {
+    if length.is_some_and(|length| length > passing::most(route.stream)) {
         state
             .metrics
             .cut_off(&format!("{}/{}", route.tenant, route.name));
         return failed();
     }
+    let passing = if route.stream {
+        let mut stopping = state.stopping.subscribe();
+        Passing::stream(body, async move {
+            let _ = stopping.wait_for(|stopping| *stopping).await;
+        })
+    } else {
+        Passing::held(body, deadline)
+    };
     let reply = Reply {
-        from: From::Function {
-            body,
-            left: MAX_ANSWER,
-            deadline: Box::pin(sleep_until(deadline)),
-        },
+        from: From::Function(passing),
         record: None,
     };
     Response::from_parts(parts, reply)
@@ -1365,7 +1393,7 @@ impl Drop for Place {
 
 impl Running {
     /// A place in each of these, which have room for so many, or none.
-    fn enter(self: &Arc<Self>, wanted: [(String, u32); 3]) -> Option<Vec<Place>> {
+    fn enter(self: &Arc<Self>, wanted: Vec<(String, u32)>) -> Option<Vec<Place>> {
         let mut all = lock(&self.0);
         if is_full(&all, &wanted) {
             return None;
@@ -1390,9 +1418,9 @@ fn is_full(all: &HashMap<String, u32>, wanted: &[(String, u32)]) -> bool {
     wanted.any(|(of, most)| all.get(of).is_some_and(|count| count >= most))
 }
 
-/// What a request takes a place in: its route, its tenant and all.
-fn places_of(route: &Route, most: u32) -> [(String, u32); 3] {
-    [
+/// What a request takes a place in: its route, its tenant and all, and its tenant's streams.
+fn places_of(route: &Route, most: u32) -> Vec<(String, u32)> {
+    let mut places = vec![
         (
             format!("{}/{}", route.tenant, route.name),
             route.concurrency,
@@ -1400,13 +1428,21 @@ fn places_of(route: &Route, most: u32) -> [(String, u32); 3] {
         // One tenant's traffic does not stop another's.
         (format!("{}/", route.tenant), (most / 2).max(1)),
         (String::new(), most),
-    ]
+    ];
+    if route.stream {
+        places.push((format!("{}//streams", route.tenant), STREAMS));
+    }
+    places
 }
 
 /// What is counted once a request has ended, and the places that it holds until then.
 struct Record {
     state: Arc<State>,
     label: String,
+    /// For a line about it, if its answer breaks off.
+    about: String,
+    trace: String,
+    event: String,
     status: Option<u16>,
     started: Instant,
     received: u64,
@@ -1422,11 +1458,7 @@ pub struct Reply {
 
 enum From {
     Own(Full<Bytes>),
-    Function {
-        body: Incoming,
-        left: u64,
-        deadline: Pin<Box<Sleep>>,
-    },
+    Function(Passing<Incoming>),
 }
 
 impl Reply {
@@ -1460,34 +1492,14 @@ impl Body for Reply {
             From::Own(body) => Pin::new(body)
                 .poll_frame(task)
                 .map_err(|never| match never {}),
-            From::Function {
-                body,
-                left,
-                deadline,
-            } => {
-                let polled = match Pin::new(body).poll_frame(task) {
-                    Poll::Ready(Some(Ok(frame))) => {
-                        let length = frame.data_ref().map_or(0, |data| data.len() as u64);
-                        match left.checked_sub(length) {
-                            Some(rest) => {
-                                *left = rest;
-                                Poll::Ready(Some(Ok(frame)))
-                            }
-                            None => Poll::Ready(Some(Err("the answer is too large".into()))),
-                        }
-                    }
-                    Poll::Pending if deadline.as_mut().poll(task).is_ready() => {
-                        Poll::Ready(Some(Err("the answer took too long".into())))
-                    }
-                    other => other.map_err(Problem::from),
-                };
-                // The connection breaks off, so that the client does not take a part for all.
-                if let (Poll::Ready(Some(Err(_))), Some(record)) = (&polled, &this.record) {
-                    record.state.metrics.cut_off(&record.label);
-                }
-                polled
-            }
+            From::Function(body) => Pin::new(body).poll_frame(task),
         };
+        if let (Poll::Ready(Some(Err(problem))), Some(record)) = (&polled, &this.record) {
+            record.state.metrics.cut_off(&record.label);
+            let (about, trace, event) = (&record.about, &record.trace, &record.event);
+            let text = format!("the answer broke off: {problem}");
+            warn(&record.state, about, trace, event, text);
+        }
         if let (Poll::Ready(Some(Ok(frame))), Some(record)) = (&polled, &mut this.record) {
             record.sent += frame.data_ref().map_or(0, |data| data.len() as u64);
         }
@@ -1497,14 +1509,14 @@ impl Body for Reply {
     fn is_end_stream(&self) -> bool {
         match &self.from {
             From::Own(body) => body.is_end_stream(),
-            From::Function { body, .. } => body.is_end_stream(),
+            From::Function(body) => body.is_end_stream(),
         }
     }
 
     fn size_hint(&self) -> SizeHint {
         match &self.from {
             From::Own(body) => body.size_hint(),
-            From::Function { body, .. } => body.size_hint(),
+            From::Function(body) => body.size_hint(),
         }
     }
 }

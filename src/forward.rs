@@ -20,9 +20,10 @@ const HOP_BY_HOP: [&str; 8] = [
 ];
 
 /// What a client may not send, besides `ce-*` and `x-forwarded-*`.
-const NOT_FROM_CLIENTS: [&str; 15] = [
+const NOT_FROM_CLIENTS: [&str; 16] = [
     "marshalyard-token",
     "roundhouse-token",
+    "roundhouse-answer",
     "forwarded",
     "x-real-ip",
     "traceparent",

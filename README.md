@@ -23,6 +23,7 @@ Every setting is in [gatehouse.example.yaml](gatehouse.example.yaml).
   function checks), and `stationmaster` needs `gatehouse:CallRoute` on `gatehouse:<tenant>:route/<name>`.
 - **Many routes at once** come from an OpenAPI document: see [below](#from-an-openapi-document).
 - **For a webhook,** a route can take `event` in place of `to`: see [below](#answered-later).
+- **For text that a function writes as it goes,** there is `stream: true`: see [below](#bit-by-bit).
 - **An authorizer** decides instead, with `access: { authorizer: { function: check-session } }`: see below.
 - **Users of an application** are let in by their tokens, with `access: { jwt: { issuer: …, audience: … } }`: see below.
 - **Rates:** by default a client may ask a route 20 times a second, and all together 200 times. A client is an IPv4
@@ -62,7 +63,7 @@ paths:
 ```
 
 - **Each operation is a route** named `<api>.<operationId>`, such as `catalog.getItem`. `x-marshalyard` takes
-  `function`, `access`, `timeout`, `rate`, `concurrency` and `cors`; at the top of the document all but `access`, for
+  `function`, `access`, `timeout`, `rate`, `concurrency`, `cors` and `stream`; at the top of the document all but `access`, for
   every operation.
 - **Checked:** parameters in the path, query and headers, that a required body is there, its type, and a JSON body
   against its `schema`. Answers are not checked.
@@ -205,6 +206,21 @@ body is there. So a slow upload keeps nobody from a function, and the route's `t
 
 A client is an IPv4 address, or the first 64 bits of an IPv6 one. Behind a proxy that is not in `server.behind`, all clients
 are one.
+
+## Bit by bit
+
+An answer is held until the function has ended well, so a client never gets a `200` from a function that then fails. With
+`stream: true` the client gets status and headers as soon as the function has set them, and the body as it is written: for
+server-sent events, text from a language model, or a large download. roundhouse has to be 0.24 or later.
+
+- **Something can still go wrong after the status.** The connection is then closed without the end that HTTP has, which a
+  client notices, and the log says why.
+- **Time:** the route's `timeout` is for the start. Then there may be 60 seconds without anything, so write a comment line now
+  and then, and 15 minutes in all. The function's own `timeout`, in roundhouse, is for the whole call and has to be raised.
+- **Size:** 100 MiB. Other answers may have 10 MiB.
+- **At once:** 32 requests of a tenant to routes that stream, besides the other limits. A stream keeps its place until it ends.
+- A client that reads slowly slows the function down.
+- If gatehouse stops, streams end early. A browser's `EventSource` connects again by itself.
 
 ## What a client gets
 

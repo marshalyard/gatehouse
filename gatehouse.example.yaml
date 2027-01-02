@@ -48,6 +48,7 @@ tenants:
         #     require: { groups: [admins] }
         # allow_from: [203.0.113.0/24]     # only these addresses, on top of `access`
         # rate: { per_client: 5/s }
+        # stream: true                     # the client gets the answer as the function writes it
         # cors:                            # which pages of other addresses may use it
         #   origins: ['https://shop.example']
         #   headers: [content-type, authorization]

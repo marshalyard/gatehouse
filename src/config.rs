@@ -123,6 +123,8 @@ pub struct Route {
     pub cors: Option<Cors>,
     pub timeout: Duration,
     pub concurrency: u32,
+    /// Whether the client gets an answer as the function writes it. `timeout` is then for its start.
+    pub stream: bool,
     /// For an operation of an API, what is checked of its requests. Its path may have parameters.
     pub operation: Option<Arc<Operation>>,
     /// If there is one, no function is called, and `to` is empty.
@@ -393,6 +395,8 @@ struct RouteFile {
     allow_from: Option<Vec<String>>,
     rate: Option<RateFile>,
     cors: Option<CorsFile>,
+    #[serde(default)]
+    stream: bool,
 }
 
 #[derive(Deserialize)]
@@ -998,6 +1002,7 @@ impl Shared<'_> {
             cors: None,
             timeout: self.defaults.timeout,
             concurrency: self.defaults.concurrency,
+            stream: false,
             operation: None,
             own: Some(Own::Unavailable),
         })
@@ -1039,6 +1044,10 @@ impl Shared<'_> {
         let to = raw.to.unwrap_or_default();
         if raw.event.is_some() && !self.around.pointsman {
             check.fail(&format!("{at}.event"), "needs the `pointsman` section");
+        }
+        if raw.event.is_some() && raw.stream {
+            let problem = "goes with `to`: an event has no answer to stream";
+            check.fail(&format!("{at}.stream"), problem);
         }
         let event = raw.event.map(|raw| event(check, at, raw));
         let access = access(check, at, raw.access, self.around);
@@ -1083,6 +1092,7 @@ impl Shared<'_> {
             cors,
             timeout,
             concurrency,
+            stream: raw.stream,
             operation: None,
             own: None,
         }
